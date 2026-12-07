@@ -593,7 +593,7 @@ impl App {
     }
 }
 // Keep the popup menu outside the App borrow: TrackPopupMenu dispatches nested messages.
-unsafe fn menu(hwnd: HWND) {
+unsafe fn menu(hwnd: HWND, from_tray: bool) {
     unsafe {
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
         if pointer.is_null() {
@@ -634,11 +634,13 @@ unsafe fn menu(hwnd: HWND) {
                 },
             ),
             (3, "Switch Monitor"),
-            (0, ""),
-            (7, "Start with Windows"),
-            (0, ""),
-            (4, "Quit"),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            [(0, ""), (7, "Start with Windows"), (0, ""), (4, "Quit")]
+                .into_iter()
+                .filter(|_| from_tray),
+        ) {
             if id == 3 && !multiple_monitors {
                 continue;
             }
@@ -711,7 +713,7 @@ unsafe extern "system" fn window_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         if msg == WM_RBUTTONUP || (msg == WM_TRAY && lparam as u32 == WM_RBUTTONUP) {
-            menu(hwnd);
+            menu(hwnd, msg == WM_TRAY);
             return 0;
         }
         if msg == WM_NCDESTROY {
@@ -879,7 +881,7 @@ unsafe extern "system" fn window_proc(
                             if app.adjusting {
                                 app.toggle_adjusting(hwnd);
                             } else {
-                                DestroyWindow(hwnd);
+                                app.toggle_visible(hwnd);
                             }
                         }
                         app.escape_down = down;
@@ -905,9 +907,13 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_KEYDOWN
-                if wparam == VK_ESCAPE as usize && lparam & (1 << 30) == 0 && !app.escape_down =>
+                if wparam == VK_ESCAPE as usize
+                    && lparam & (1 << 30) == 0
+                    && !app.escape_down
+                    && app.visible =>
             {
-                DestroyWindow(hwnd);
+                app.escape_down = true;
+                app.toggle_visible(hwnd);
                 0
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
