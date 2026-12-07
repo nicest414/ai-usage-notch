@@ -83,10 +83,19 @@ impl State {
     }
 }
 pub fn path() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("ai_usage_notch/state_rs.json")
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(target_os = "macos")]
+    let base = crate::providers::home().join("Library/Application Support");
+    #[cfg(target_os = "linux")]
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| crate::providers::home().join(".local/state"));
+    base.join("ai_usage_notch/state_rs.json")
 }
 #[cfg(test)]
 mod tests {

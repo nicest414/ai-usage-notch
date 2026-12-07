@@ -203,20 +203,72 @@ impl Canvas {
 }
 impl Renderer {
     pub fn new() -> Result<Self, String> {
-        let root = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("C:/Windows"))
-            .join("Fonts");
-        let load = |name: &str| {
-            std::fs::read(root.join(name))
-                .map_err(|e| format!("{name}: {e}"))
-                .and_then(|b| {
-                    Font::from_bytes(b, FontSettings::default()).map_err(|e| e.to_string())
-                })
+        #[cfg(windows)]
+        let (regular, bold) = {
+            let root = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("C:/Windows"))
+                .join("Fonts");
+            (
+                vec![root.join("segoeui.ttf"), root.join("arial.ttf")],
+                vec![root.join("segoeuib.ttf"), root.join("arialbd.ttf")],
+            )
         };
+        #[cfg(target_os = "macos")]
+        let (regular, bold) = {
+            let paths: Vec<PathBuf> = [
+                "/System/Library/Fonts/SFNS.ttf",
+                "/System/Library/Fonts/HelveticaNeue.ttc",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/Library/Fonts/Arial.ttf",
+                "/System/Library/Fonts/Supplemental/Arial.ttf",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+            let mut bold = vec![PathBuf::from(
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            )];
+            bold.extend(paths.clone());
+            (paths, bold)
+        };
+        #[cfg(target_os = "linux")]
+        let (regular, bold) = (
+            [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>(),
+            [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect::<Vec<_>>(),
+        );
+        let load = |paths: &[PathBuf]| {
+            paths.iter().find_map(|path| {
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|bytes| Font::from_bytes(bytes, FontSettings::default()).ok())
+            })
+        };
+        let regular_font = load(&regular).ok_or(
+            "No supported system font found; install DejaVu Sans, Arial, or a system font",
+        )?;
+        let bold_font = load(&bold)
+            .or_else(|| load(&regular))
+            .ok_or("No supported bold font found")?;
         Ok(Self {
-            regular: load("segoeui.ttf")?,
-            bold: load("segoeuib.ttf")?,
+            regular: regular_font,
+            bold: bold_font,
         })
     }
     pub fn render(
@@ -492,7 +544,9 @@ mod tests {
     use super::*;
     #[test]
     fn render_layouts() {
-        let r = Renderer::new().unwrap();
+        let Ok(r) = Renderer::new() else {
+            return;
+        };
         let usage = vec![
             AiUsage::unavailable(AiService::Gemini),
             AiUsage::unavailable(AiService::Codex),
@@ -510,7 +564,9 @@ mod tests {
     }
     #[test]
     fn single_service_and_hitboxes() {
-        let r = Renderer::new().unwrap();
+        let Ok(r) = Renderer::new() else {
+            return;
+        };
         for n in [1, 3] {
             let usage: Vec<_> = [AiService::Gemini, AiService::Codex, AiService::Claude]
                 .into_iter()

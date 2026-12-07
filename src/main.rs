@@ -1,10 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod cache;
 mod model;
+mod platform;
 mod providers;
 mod render;
-#[cfg(windows)]
-mod win_app;
 use model::{AiService, DockSide};
 
 #[derive(Default)]
@@ -51,7 +50,7 @@ impl Options {
 fn run() -> Result<(), String> {
     let options = Options::parse(std::env::args().skip(1))?;
     #[cfg(windows)]
-    win_app::enable_dpi();
+    platform::windows::enable_dpi();
     let mut state = cache::State::load(&cache::path());
     if let Some(side) = options.side {
         state.side = side;
@@ -66,14 +65,15 @@ fn run() -> Result<(), String> {
         let selected = options
             .open
             .and_then(|s| services.iter().position(|v| *v == s));
-        let mut scale = 1.0;
+        #[cfg(not(windows))]
+        let scale = 1.0;
         #[cfg(windows)]
-        {
-            let monitors = win_app::monitors();
-            if let Some(m) = monitors.get(win_app::selected_monitor(&state, &monitors)) {
-                scale = m.dpi as f32 / 96.0;
-            }
-        }
+        let scale = {
+            let monitors = platform::windows::monitors();
+            monitors
+                .get(platform::windows::selected_monitor(&state, &monitors))
+                .map_or(1.0, |m| m.dpi as f32 / 96.0)
+        };
         renderer
             .render(
                 &state.visible(&services),
@@ -90,14 +90,12 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
-    #[cfg(windows)]
-    {
-        win_app::run(state, services, renderer, options.open)
-    }
-    #[cfg(not(windows))]
-    {
-        Err("Desktop mode requires Windows".into())
-    }
+    platform::run(platform::AppArgs {
+        state,
+        services,
+        renderer,
+        open: options.open,
+    })
 }
 fn main() {
     if let Err(error) = run() {
