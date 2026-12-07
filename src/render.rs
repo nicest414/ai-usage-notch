@@ -439,17 +439,8 @@ impl Renderer {
                 12.0,
                 WHITE,
             );
-            for (j, action) in [
-                Action::Refresh,
-                Action::Side,
-                Action::Monitor,
-                Action::Pin,
-                Action::Quit,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let bx = x + 151.0 + j as f32 * 23.0;
+            for (j, action) in [Action::Refresh, Action::Pin].into_iter().enumerate() {
+                let bx = x + 210.0 + j as f32 * 28.0;
                 let by = y + 15.0;
                 let color = if action == Action::Pin && pinned {
                     [28, 215, 96]
@@ -469,40 +460,6 @@ impl Renderer {
                             1.2,
                         );
                     }
-                    Action::Side => {
-                        c.line(
-                            &[
-                                (bx + 2.0, by + 5.0),
-                                (bx + 14.0, by + 5.0),
-                                (bx + 11.0, by + 2.0),
-                            ],
-                            color,
-                            1.2,
-                        );
-                        c.line(
-                            &[
-                                (bx + 14.0, by + 11.0),
-                                (bx + 2.0, by + 11.0),
-                                (bx + 5.0, by + 14.0),
-                            ],
-                            color,
-                            1.2,
-                        );
-                    }
-                    Action::Monitor => {
-                        c.rect(bx + 1.0, by + 2.0, 14.0, 10.0, 1.0, color);
-                        c.rect(bx + 2.0, by + 3.0, 12.0, 8.0, 0.5, [19, 22, 29]);
-                        c.line(
-                            &[
-                                (bx + 8.0, by + 12.0),
-                                (bx + 8.0, by + 15.0),
-                                (bx + 4.0, by + 15.0),
-                                (bx + 12.0, by + 15.0),
-                            ],
-                            color,
-                            1.0,
-                        );
-                    }
                     Action::Pin => {
                         c.line(
                             &[
@@ -518,10 +475,6 @@ impl Renderer {
                             1.0,
                         );
                         c.line(&[(bx + 8.0, by + 10.0), (bx + 8.0, by + 16.0)], color, 1.0);
-                    }
-                    Action::Quit => {
-                        c.line(&[(bx + 4.0, by + 4.0), (bx + 12.0, by + 12.0)], color, 1.3);
-                        c.line(&[(bx + 12.0, by + 4.0), (bx + 4.0, by + 12.0)], color, 1.3);
                     }
                     _ => {}
                 }
@@ -879,13 +832,27 @@ mod tests {
                 .collect();
             for side in [DockSide::Left, DockSide::Right] {
                 let frame = r.render(&usage, side, Some(n - 1), false, 1.0, false, 0.0);
-                for action in [
-                    Action::Refresh,
-                    Action::Side,
-                    Action::Monitor,
-                    Action::Pin,
-                    Action::Quit,
-                ] {
+                let buttons: Vec<_> = frame
+                    .hits
+                    .iter()
+                    .filter(|h| !matches!(h.action, Action::Ring(_) | Action::Card))
+                    .collect();
+                assert_eq!(
+                    buttons.iter().map(|h| h.action).collect::<Vec<_>>(),
+                    [Action::Refresh, Action::Pin]
+                );
+                let card = frame
+                    .hits
+                    .iter()
+                    .find(|h| h.action == Action::Card)
+                    .unwrap();
+                let refresh = buttons[0];
+                let pin = buttons[1];
+                assert_eq!(card.x + card.w - (pin.x + pin.w), 13.0);
+                assert_eq!(pin.x - (refresh.x + refresh.w), 6.0);
+                assert_eq!(refresh.y, pin.y);
+                assert!(refresh.y >= card.y && refresh.y + refresh.h < card.y + 46.0);
+                for action in [Action::Refresh, Action::Pin] {
                     let hit = frame.hits.iter().find(|h| h.action == action).unwrap();
                     assert!(
                         hit.x >= 0.0
