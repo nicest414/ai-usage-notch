@@ -82,7 +82,7 @@ fn monitors(mtm: MainThreadMarker) -> Vec<Monitor> {
     });
     result
 }
-fn placement(m: Monitor, side: DockSide, h: f64) -> NSRect {
+fn placement(m: Monitor, side: DockSide, h: f64, top_offset: f32) -> NSRect {
     // AppKit global coordinates grow upward; tiny-skia and hit boxes grow downward.
     let x = m.frame.origin.x
         + if side == DockSide::Right {
@@ -91,7 +91,16 @@ fn placement(m: Monitor, side: DockSide, h: f64) -> NSRect {
             0.0
         };
     NSRect::new(
-        NSPoint::new(x, m.work.origin.y + (m.work.size.height - h) / 2.0),
+        NSPoint::new(
+            x,
+            m.work.origin.y + m.work.size.height
+                - h
+                - f64::from(super::clamp_top_offset(
+                    top_offset,
+                    m.work.size.height as f32,
+                    h as f32,
+                )),
+        ),
         NSSize::new(f64::from(WIDTH), h),
     )
 }
@@ -122,10 +131,10 @@ mod tests {
             work: NSRect::new(NSPoint::new(-1920.0, -1050.0), NSSize::new(1920.0, 1020.0)),
             scale: 2.0,
         };
-        let rect = placement(m, DockSide::Right, 208.0);
+        let rect = placement(m, DockSide::Right, 208.0, 140.0);
         assert_eq!(rect.origin.x, -360.0);
-        assert_eq!(rect.origin.y, -644.0);
-        assert_eq!(placement(m, DockSide::Left, 208.0).origin.x, -1920.0);
+        assert_eq!(rect.origin.y, -378.0);
+        assert_eq!(placement(m, DockSide::Left, 208.0, 140.0).origin.x, -1920.0);
         let mut pixmap = tiny_skia::Pixmap::new(720, 416).unwrap();
         pixmap.data_mut()[(20 * 720 + 40) * 4 + 3] = 255;
         let frame = Frame {
@@ -161,14 +170,29 @@ mod tests {
         );
     }
 }
-fn menu(mtm: MainThreadMarker, view: &NotchView, event: &NSEvent) -> Option<Action> {
+fn menu(
+    mtm: MainThreadMarker,
+    view: &NotchView,
+    event: &NSEvent,
+    adjusting: bool,
+) -> Option<Action> {
     let allocated = MenuTarget::alloc(mtm).set_ivars(Cell::new(0));
     let target: Retained<MenuTarget> = unsafe { msg_send![super(allocated), init] };
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
-    for (index, label) in ["Refresh", "Switch Side", "Switch Monitor", "Quit"]
-        .iter()
-        .enumerate()
+    for (index, label) in [
+        "Refresh",
+        "Switch Side",
+        "Switch Monitor",
+        "Quit",
+        if adjusting {
+            "Done Adjusting"
+        } else {
+            "Adjust Position"
+        },
+    ]
+    .iter()
+    .enumerate()
     {
         let item = unsafe {
             menu.addItemWithTitle_action_keyEquivalent(
@@ -188,6 +212,7 @@ fn menu(mtm: MainThreadMarker, view: &NotchView, event: &NSEvent) -> Option<Acti
         2 => Some(Action::Side),
         3 => Some(Action::Monitor),
         4 => Some(Action::Quit),
+        5 => Some(Action::Adjust),
         _ => None,
     }
 }
@@ -203,7 +228,18 @@ pub fn run(args: AppArgs) -> Result<(), String> {
         let mut app = Desktop::new(args, displays.len());
         let mut scale = displays[app.monitor].scale;
         let h = f64::from(height(app.args.state.visible(&app.args.services).len()));
-        let mut rect = placement(displays[app.monitor], app.args.state.side, h);
+        app.set_top_offset(
+            app.top_offset,
+            displays[app.monitor].work.size.height as f32,
+            h as f32,
+        );
+        let mut rect = placement(
+            displays[app.monitor],
+            app.args.state.side,
+            h,
+            app.top_offset,
+        );
+        let mut drag: Option<(f64, f32)> = None;
         let allocated = NotchWindow::alloc(mtm).set_ivars(());
         let window: Retained<NotchWindow> = unsafe {
             msg_send![super(allocated), initWithContentRect: rect,
@@ -226,17 +262,30 @@ pub fn run(args: AppArgs) -> Result<(), String> {
         };
         window.setContentView(Some(&view));
         window.orderFrontRegardless();
+        if app.adjusting {
+            window.makeKeyWindow();
+        }
         application.finishLaunching();
         let mut frame = app.frame(scale);
         while !app.quit {
             let result: Result<(), String> = autoreleasepool(|_| {
                 let (hover, visible) = cursor(&frame, rect, scale);
-                window.setIgnoresMouseEvents(!visible);
+                window.setIgnoresMouseEvents(!visible && drag.is_none());
                 app.tick(hover);
                 if app.dirty {
                     scale = displays[app.monitor].scale;
                     let h = f64::from(height(app.args.state.visible(&app.args.services).len()));
-                    rect = placement(displays[app.monitor], app.args.state.side, h);
+                    app.set_top_offset(
+                        app.top_offset,
+                        displays[app.monitor].work.size.height as f32,
+                        h as f32,
+                    );
+                    rect = placement(
+                        displays[app.monitor],
+                        app.args.state.side,
+                        h,
+                        app.top_offset,
+                    );
                     frame = app.frame(scale);
                     let png = frame.pixmap.encode_png().map_err(|e| e.to_string())?;
                     let data = NSData::with_bytes(&png);
@@ -260,6 +309,10 @@ pub fn run(args: AppArgs) -> Result<(), String> {
                     match event.r#type() {
                         NSEventType::LeftMouseDown if ours => {
                             window.makeKeyWindow();
+                            if app.adjusting {
+                                drag = Some((NSEvent::mouseLocation().y, app.top_offset));
+                                return Ok(());
+                            }
                             let p = event.locationInWindow();
                             if let Some(action) =
                                 hit(&frame, p.x as f32, (rect.size.height - p.y) as f32)
@@ -267,12 +320,46 @@ pub fn run(args: AppArgs) -> Result<(), String> {
                                 app.action(action, displays.len());
                             }
                         }
-                        NSEventType::RightMouseDown if ours => {
-                            if let Some(action) = menu(mtm, &view, &event) {
-                                app.action(action, displays.len());
+                        NSEventType::LeftMouseDragged if drag.is_some() => {
+                            if let Some((start_y, start_offset)) = drag {
+                                let offset =
+                                    start_offset + (start_y - NSEvent::mouseLocation().y) as f32;
+                                app.set_top_offset(
+                                    offset,
+                                    displays[app.monitor].work.size.height as f32,
+                                    rect.size.height as f32,
+                                );
+                                rect = placement(
+                                    displays[app.monitor],
+                                    app.args.state.side,
+                                    rect.size.height,
+                                    app.top_offset,
+                                );
+                                window.setFrame_display(rect, false);
                             }
                         }
-                        NSEventType::KeyDown if event.keyCode() == 53 => app.quit = true,
+                        NSEventType::LeftMouseUp if drag.is_some() => {
+                            drag = None;
+                            app.save();
+                        }
+                        NSEventType::RightMouseDown if ours => {
+                            if let Some(action) = menu(mtm, &view, &event, app.adjusting) {
+                                drag = None;
+                                app.action(action, displays.len());
+                                if app.adjusting {
+                                    window.makeKeyWindow();
+                                }
+                            }
+                        }
+                        NSEventType::KeyDown
+                            if app.adjusting && [53, 36, 76].contains(&event.keyCode()) =>
+                        {
+                            drag = None;
+                            app.toggle_adjusting();
+                        }
+                        NSEventType::KeyDown if event.keyCode() == 53 && !event.isARepeat() => {
+                            app.quit = true
+                        }
                         _ => application.sendEvent(&event),
                     }
                 }

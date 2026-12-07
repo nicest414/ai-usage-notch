@@ -8,6 +8,8 @@ use std::{
 #[serde(default)]
 pub struct State {
     pub monitor_index: Option<usize>,
+    #[serde(default)]
+    pub top_offset: Option<f32>,
     pub side: DockSide,
     pub usage: Vec<AiUsage>,
 }
@@ -106,6 +108,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("notch-cache-{}.json", std::process::id()));
         let mut state = State {
             monitor_index: Some(2),
+            top_offset: Some(275.5),
             side: DockSide::Left,
             ..State::default()
         };
@@ -120,6 +123,7 @@ mod tests {
         assert_eq!(loaded.usage[0].current.percent, 76);
         assert_eq!(loaded.side, DockSide::Left);
         assert_eq!(loaded.monitor_index, Some(2));
+        assert_eq!(loaded.top_offset, Some(275.5));
         let visible = loaded.visible(&[AiService::Gemini, AiService::Codex, AiService::Claude]);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].service, AiService::Codex);
@@ -131,5 +135,18 @@ mod tests {
             1
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_state_has_default_position() {
+        let state: State =
+            serde_json::from_str(r#"{"monitor_index":0,"side":"Right","usage":[]}"#).unwrap();
+        assert_eq!(state.top_offset, None);
+        assert_eq!(
+            state
+                .top_offset
+                .unwrap_or(crate::platform::DEFAULT_TOP_OFFSET),
+            140.0
+        );
     }
 }

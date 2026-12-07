@@ -8,6 +8,7 @@ use model::{AiService, DockSide};
 
 #[derive(Default)]
 struct Options {
+    adjust: bool,
     open: Option<AiService>,
     side: Option<DockSide>,
     monitor: Option<usize>,
@@ -17,7 +18,9 @@ impl Options {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut o = Self::default();
         for arg in args {
-            if let Some(v) = arg.strip_prefix("--open=") {
+            if arg == "--adjust" {
+                o.adjust = true;
+            } else if let Some(v) = arg.strip_prefix("--open=") {
                 o.open = Some(match v {
                     "gemini" => AiService::Gemini,
                     "codex" => AiService::Codex,
@@ -76,7 +79,14 @@ fn run() -> Result<(), String> {
                 .map_or(1.0, |m| m.dpi as f32 / 96.0)
         };
         renderer
-            .render(&usages, state.side, selected, selected.is_some(), scale)
+            .render(
+                &usages,
+                state.side,
+                selected,
+                selected.is_some(),
+                scale,
+                options.adjust,
+            )
             .pixmap
             .save_png(path)
             .map_err(|e| e.to_string())?;
@@ -90,6 +100,7 @@ fn run() -> Result<(), String> {
         services,
         renderer,
         open: options.open,
+        adjust: options.adjust,
     })
 }
 fn main() {
@@ -108,5 +119,19 @@ fn main() {
             );
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjust_flag_is_optional_and_composes_with_open() {
+        assert!(!Options::parse(std::iter::empty()).unwrap().adjust);
+        let options =
+            Options::parse(["--adjust", "--open=codex"].into_iter().map(str::to_owned)).unwrap();
+        assert!(options.adjust);
+        assert_eq!(options.open, Some(AiService::Codex));
     }
 }

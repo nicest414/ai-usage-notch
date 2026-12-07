@@ -16,6 +16,7 @@ pub enum Action {
     Pin,
     Quit,
     Card,
+    Adjust,
 }
 #[derive(Clone, Copy)]
 pub struct HitBox {
@@ -278,6 +279,7 @@ impl Renderer {
         selected: Option<usize>,
         pinned: bool,
         scale: f32,
+        adjusting: bool,
     ) -> Frame {
         let scale = if scale.is_finite() {
             scale.clamp(0.5, 8.0)
@@ -310,8 +312,33 @@ impl Renderer {
                 .unwrap();
         }
         c.fill(path.clone(), [10, 11, 14]);
-        c.stroke(path, [33, 36, 43], 0.7);
+        if adjusting {
+            let mut highlight = paint([56, 189, 248]);
+            highlight.set_color_rgba8(56, 189, 248, 217);
+            c.pix.stroke_path(
+                &path,
+                &highlight,
+                &Stroke {
+                    width: 1.6,
+                    ..Stroke::default()
+                },
+                c.transform(),
+                None,
+            );
+        } else {
+            c.stroke(path, [33, 36, 43], 0.7);
+        }
         let cx = if side == DockSide::Right { 328.0 } else { 32.0 };
+        if adjusting {
+            for (y, direction) in [(notch_top + 5.0, 1.0), (bottom - 5.0, -1.0)] {
+                let mut handle = PathBuilder::new();
+                handle.move_to(cx, y);
+                handle.line_to(cx - 4.0, y + direction * 5.0);
+                handle.line_to(cx + 4.0, y + direction * 5.0);
+                handle.close();
+                c.fill(handle.finish().unwrap(), [56, 189, 248]);
+            }
+        }
         for (i, u) in usage.iter().enumerate() {
             let cy = notch_top + 38.0 + i as f32 * 80.0;
             c.arc(cx, cy, 22.0, -140.0, 100.0, TRACK, 3.8);
@@ -363,7 +390,7 @@ impl Renderer {
                 action: Action::Ring(i),
             });
         }
-        if let Some(index) = selected.filter(|i| *i < usage.len()) {
+        if let Some(index) = selected.filter(|i| !adjusting && *i < usage.len()) {
             let u = &usage[index];
             let cy = notch_top + 38.0 + index as f32 * 80.0;
             let x = if side == DockSide::Right { 8.0 } else { 80.0 };
@@ -554,6 +581,56 @@ mod tests {
     use crate::model::visible_usages;
 
     #[test]
+    fn adjusting_suppresses_card_and_draws_cyan_handles_and_edge() {
+        let r = Renderer::new().expect("system font");
+        for n in [1, 2, 3] {
+            let usage = vec![AiUsage::unavailable(AiService::Codex); n];
+            for side in [DockSide::Left, DockSide::Right] {
+                for scale in [1.0, 1.5, 2.0] {
+                    let frame = r.render(&usage, side, Some(0), true, scale, true);
+                    let closed = r.render(&usage, side, None, false, scale, true);
+                    assert_eq!(frame.pixmap.data(), closed.pixmap.data());
+                    assert!(
+                        frame
+                            .hits
+                            .iter()
+                            .all(|h| matches!(h.action, Action::Ring(_)))
+                    );
+                    let top = (height(n) - (48.0 + n as f32 * 80.0)) / 2.0;
+                    let cx = if side == DockSide::Left { 32.0 } else { 328.0 };
+                    // Both triangles have a solid cyan interior.
+                    for y in [top + 8.0, height(n) - top - 8.0] {
+                        let p = frame
+                            .pixmap
+                            .pixel((cx * scale) as u32, (y * scale) as u32)
+                            .unwrap();
+                        assert_eq!(
+                            (p.red(), p.green(), p.blue(), p.alpha()),
+                            (56, 189, 248, 255)
+                        );
+                    }
+                    // The formerly dark inner edge now has a bright blue highlight.
+                    let edge_x = if side == DockSide::Left { 64.0 } else { 296.0 };
+                    let p = frame
+                        .pixmap
+                        .pixel((edge_x * scale) as u32, (height(n) * scale / 2.0) as u32)
+                        .unwrap();
+                    assert!(p.blue() > 100 && p.green() > p.red() * 2);
+                    let card_x = if side == DockSide::Left { 200.0 } else { 150.0 };
+                    assert_eq!(
+                        frame
+                            .pixmap
+                            .pixel((card_x * scale) as u32, (100.0 * scale) as u32)
+                            .unwrap()
+                            .alpha(),
+                        0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn filtered_layout_and_hitboxes_resize_with_available_services() {
         let r = Renderer::new().expect("system font");
         let mut usages: Vec<_> = [AiService::Gemini, AiService::Codex, AiService::Claude]
@@ -567,7 +644,7 @@ mod tests {
             let visible = visible_usages(&usages);
             let n = available.max(1);
             for side in [DockSide::Left, DockSide::Right] {
-                let frame = r.render(&visible, side, Some(n - 1), false, 1.0);
+                let frame = r.render(&visible, side, Some(n - 1), false, 1.0, false);
                 assert_eq!(frame.pixmap.height(), height(n) as u32);
                 let rings: Vec<_> = frame
                     .hits
@@ -608,7 +685,7 @@ mod tests {
                 u.has_data = has_data;
                 u.current.percent = percent;
                 u.secondary.percent = 99;
-                let frame = r.render(&[u], side, None, false, 1.0);
+                let frame = r.render(&[u], side, None, false, 1.0, false);
                 let cy = (height(1) - 128.0) / 2.0 + 38.0;
                 let mut expected = Canvas {
                     pix: Pixmap::new(360, 208).unwrap(),
@@ -651,7 +728,7 @@ mod tests {
         for side in [DockSide::Right, DockSide::Left] {
             for selected in [None, Some(0), Some(1)] {
                 for scale in [1.0, 1.5, 2.0] {
-                    let frame = r.render(&usage, side, selected, true, scale);
+                    let frame = r.render(&usage, side, selected, true, scale, false);
                     assert_eq!(frame.pixmap.width(), (360.0 * scale) as u32);
                     assert_eq!(frame.pixmap.height(), (240.0 * scale) as u32);
                     assert!(frame.pixmap.data().iter().any(|x| *x != 0));
@@ -677,7 +754,7 @@ mod tests {
                 })
                 .collect();
             for side in [DockSide::Left, DockSide::Right] {
-                let frame = r.render(&usage, side, Some(n - 1), false, 1.0);
+                let frame = r.render(&usage, side, Some(n - 1), false, 1.0, false);
                 for action in [
                     Action::Refresh,
                     Action::Side,

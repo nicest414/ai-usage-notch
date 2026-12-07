@@ -16,6 +16,8 @@ use std::{
 };
 
 pub struct Desktop {
+    pub adjusting: bool,
+    pub top_offset: f32,
     pub args: AppArgs,
     pub selected: Option<usize>,
     pub pinned: bool,
@@ -37,6 +39,7 @@ impl Desktop {
                 .iter()
                 .position(|u| u.service == s)
         });
+        let selected = selected.filter(|_| !args.adjust);
         let monitor = args
             .state
             .monitor_index
@@ -44,6 +47,8 @@ impl Desktop {
             .unwrap_or(monitors.saturating_sub(1));
         let (tx, rx) = mpsc::channel();
         let app = Self {
+            adjusting: args.adjust,
+            top_offset: args.state.top_offset.unwrap_or(super::DEFAULT_TOP_OFFSET),
             args,
             selected,
             pinned: selected.is_some(),
@@ -60,10 +65,25 @@ impl Desktop {
         app.refresh();
         app
     }
-    pub fn save(&self) {
+    pub fn save(&mut self) {
+        self.args.state.top_offset = Some(self.top_offset);
         if let Err(e) = self.args.state.save(&cache::path()) {
             eprintln!("Cache: {e}");
         }
+    }
+    pub fn toggle_adjusting(&mut self) {
+        self.adjusting = !self.adjusting;
+        self.selected = None;
+        self.pending = None;
+        self.pinned = false;
+        self.hover_since = Instant::now();
+        self.dirty = true;
+        self.save();
+    }
+    pub fn set_top_offset(&mut self, offset: f32, work_h: f32, window_h: f32) {
+        self.top_offset = super::clamp_top_offset(offset, work_h, window_h);
+        self.args.state.top_offset = Some(self.top_offset);
+        self.dirty = true;
     }
     pub fn refresh(&self) {
         if self.busy.swap(true, Ordering::AcqRel) {
@@ -105,7 +125,7 @@ impl Desktop {
             self.hover_since = Instant::now();
             return; // The caller's hit belongs to the previous frame.
         }
-        if !self.pinned {
+        if !self.pinned && !self.adjusting {
             let next = match hit {
                 Some(Action::Ring(i)) => Some(i),
                 Some(_) => self.selected,
@@ -123,6 +143,7 @@ impl Desktop {
     }
     pub fn action(&mut self, action: Action, monitors: usize) {
         match action {
+            Action::Adjust => self.toggle_adjusting(),
             Action::Ring(i) => {
                 self.pinned = !(self.selected == Some(i) && self.pinned);
                 self.selected = Some(i);
@@ -152,6 +173,7 @@ impl Desktop {
             self.selected,
             self.pinned,
             scale,
+            self.adjusting,
         )
     }
 }
@@ -217,7 +239,10 @@ mod tests {
                 services: vec![AiService::Codex],
                 renderer,
                 open: None,
+                adjust: false,
             },
+            adjusting: false,
+            top_offset: super::super::DEFAULT_TOP_OFFSET,
             selected: None,
             pinned: false,
             monitor: 0,
@@ -245,5 +270,10 @@ mod tests {
         app.hover_since = Instant::now() - Duration::from_millis(221);
         app.tick(None);
         assert_eq!(app.selected, None);
+        app.adjusting = true;
+        app.hover_since = Instant::now() - Duration::from_millis(221);
+        app.tick(Some(Action::Ring(0)));
+        assert_eq!(app.selected, None);
+        assert_eq!(app.pending, None);
     }
 }

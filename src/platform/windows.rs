@@ -84,6 +84,9 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 struct App {
+    adjusting: bool,
+    top_offset: f32,
+    drag: Option<(i32, f32)>,
     state: State,
     services: Vec<AiService>,
     renderer: Renderer,
@@ -102,9 +105,51 @@ struct App {
     escape_down: bool,
 }
 impl App {
-    fn save(&self) {
+    fn save(&mut self) {
+        self.state.top_offset = Some(self.top_offset);
         if let Err(e) = self.state.save(&cache::path()) {
             eprintln!("Cache: {e}");
+        }
+    }
+    fn toggle_adjusting(&mut self, hwnd: HWND) {
+        self.adjusting = !self.adjusting;
+        self.drag = None;
+        self.selected = None;
+        self.pending = None;
+        self.pinned = false;
+        unsafe {
+            ReleaseCapture();
+            KillTimer(hwnd, HOVER);
+            if self.adjusting {
+                SetForegroundWindow(hwnd);
+                SetFocus(hwnd);
+            }
+        }
+        self.draw(hwnd);
+        self.save();
+    }
+    fn apply_bounds(&mut self, hwnd: HWND) {
+        if let (Some(m), Some(frame)) = (self.monitors.get(self.monitor), &self.frame) {
+            self.top_offset = super::clamp_top_offset(
+                self.top_offset,
+                (m.work.bottom - m.work.top) as f32 / self.scale,
+                frame.pixmap.height() as f32 / self.scale,
+            );
+            let y = m.work.top + (self.top_offset * self.scale).round() as i32;
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    match self.state.side {
+                        DockSide::Right => m.rect.right - frame.pixmap.width() as i32,
+                        DockSide::Left => m.rect.left,
+                    },
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
         }
     }
     fn refresh(&self, hwnd: HWND) {
@@ -139,6 +184,7 @@ impl App {
             self.selected,
             self.pinned,
             self.scale,
+            self.adjusting,
         );
         let width = frame.pixmap.width() as i32;
         let height = frame.pixmap.height() as i32;
@@ -146,7 +192,12 @@ impl App {
             DockSide::Right => monitor.rect.right - width,
             DockSide::Left => monitor.rect.left,
         };
-        let y = monitor.work.top + (monitor.work.bottom - monitor.work.top - height) / 2;
+        self.top_offset = super::clamp_top_offset(
+            self.top_offset,
+            (monitor.work.bottom - monitor.work.top) as f32 / self.scale,
+            height as f32 / self.scale,
+        );
+        let y = monitor.work.top + (self.top_offset * self.scale).round() as i32;
         unsafe {
             let screen = GetDC(null_mut());
             if screen.is_null() {
@@ -239,11 +290,12 @@ impl App {
     }
     fn placement(&mut self, hwnd: HWND) {
         self.state.monitor_index = Some(self.monitor);
-        self.save();
         self.draw(hwnd);
+        self.save();
     }
     fn action(&mut self, action: Action, hwnd: HWND) {
         match action {
+            Action::Adjust => self.toggle_adjusting(hwnd),
             Action::Ring(i) => {
                 if self.selected == Some(i) && self.pinned {
                     self.pinned = false;
@@ -284,6 +336,14 @@ unsafe fn menu(hwnd: HWND) {
             return;
         }
         for (id, label) in [
+            (5, {
+                let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
+                if !pointer.is_null() && (*pointer).borrow().adjusting {
+                    "Done Adjusting"
+                } else {
+                    "Adjust Position"
+                }
+            }),
             (1, "Refresh"),
             (2, "Switch Side"),
             (3, "Switch Monitor"),
@@ -312,6 +372,7 @@ unsafe fn menu(hwnd: HWND) {
                 2 => Some(Action::Side),
                 3 => Some(Action::Monitor),
                 4 => Some(Action::Quit),
+                5 => Some(Action::Adjust),
                 _ => None,
             } {
                 if let Ok(mut app) = (*pointer).try_borrow_mut() {
@@ -380,8 +441,38 @@ unsafe extern "system" fn window_proc(
                 app.draw(hwnd);
                 0
             }
-            WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+            WM_MOUSEACTIVATE => {
+                (if app.adjusting {
+                    MA_ACTIVATE
+                } else {
+                    MA_NOACTIVATE
+                }) as isize
+            }
+            WM_SETCURSOR if app.adjusting => {
+                SetCursor(LoadCursorW(null_mut(), IDC_SIZENS));
+                1
+            }
+            WM_LBUTTONDOWN if app.adjusting => {
+                let mut p: POINT = zeroed();
+                if GetCursorPos(&mut p) != 0 {
+                    app.drag = Some((p.y, app.top_offset));
+                    SetCapture(hwnd);
+                    SetFocus(hwnd);
+                }
+                0
+            }
             WM_MOUSEMOVE => {
+                if app.adjusting {
+                    SetCursor(LoadCursorW(null_mut(), IDC_SIZENS));
+                    if let Some((start_y, start_offset)) = app.drag {
+                        let mut p: POINT = zeroed();
+                        if GetCursorPos(&mut p) != 0 {
+                            app.top_offset = start_offset + (p.y - start_y) as f32 / app.scale;
+                            app.apply_bounds(hwnd);
+                        }
+                    }
+                    return 0;
+                }
                 if !app.tracking {
                     let mut track = TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -407,15 +498,27 @@ unsafe extern "system" fn window_proc(
             }
             WM_MOUSELEAVE => {
                 app.tracking = false;
-                if !app.pinned {
+                if !app.pinned && !app.adjusting {
                     app.pending = None;
                     SetTimer(hwnd, HOVER, 220, None);
                 }
                 0
             }
             WM_LBUTTONUP => {
+                if app.adjusting {
+                    app.drag = None;
+                    ReleaseCapture();
+                    app.save();
+                    return 0;
+                }
                 if let Some(action) = app.cursor_hit(hwnd) {
                     app.action(action, hwnd);
+                }
+                0
+            }
+            WM_CAPTURECHANGED => {
+                if app.drag.take().is_some() {
+                    app.save();
                 }
                 0
             }
@@ -428,7 +531,7 @@ unsafe extern "system" fn window_proc(
                     }
                     HOVER => {
                         KillTimer(hwnd, HOVER);
-                        if !app.pinned {
+                        if !app.pinned && !app.adjusting {
                             let next = match app.cursor_hit(hwnd) {
                                 Some(Action::Ring(i)) => Some(i),
                                 Some(_) => app.selected,
@@ -443,8 +546,15 @@ unsafe extern "system" fn window_proc(
                     }
                     KEYBOARD => {
                         let down = GetAsyncKeyState(0x1b) < 0;
-                        if down && !app.escape_down && app.cursor_hit(hwnd).is_some() {
-                            DestroyWindow(hwnd);
+                        if down
+                            && !app.escape_down
+                            && (app.adjusting || app.cursor_hit(hwnd).is_some())
+                        {
+                            if app.adjusting {
+                                app.toggle_adjusting(hwnd);
+                            } else {
+                                DestroyWindow(hwnd);
+                            }
                         }
                         app.escape_down = down;
                     }
@@ -452,7 +562,24 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
-            WM_KEYDOWN if wparam == 0x1b => {
+            WM_KEYDOWN if app.adjusting => {
+                match wparam as u16 {
+                    VK_UP | VK_DOWN => {
+                        app.top_offset += if wparam as u16 == VK_UP { -10.0 } else { 10.0 };
+                        app.apply_bounds(hwnd);
+                        app.save();
+                    }
+                    VK_RETURN | VK_ESCAPE => {
+                        app.escape_down = GetAsyncKeyState(VK_ESCAPE as i32) < 0;
+                        app.toggle_adjusting(hwnd);
+                    }
+                    _ => {}
+                }
+                0
+            }
+            WM_KEYDOWN
+                if wparam == VK_ESCAPE as usize && lparam & (1 << 30) == 0 && !app.escape_down =>
+            {
                 DestroyWindow(hwnd);
                 0
             }
@@ -478,6 +605,7 @@ pub fn run(
     services: Vec<AiService>,
     renderer: Renderer,
     open: Option<AiService>,
+    adjust: bool,
 ) -> Result<(), String> {
     let monitors = monitors();
     if monitors.is_empty() {
@@ -485,8 +613,12 @@ pub fn run(
     }
     let monitor = selected_monitor(&state, &monitors);
     let selected = open.and_then(|s| state.visible(&services).iter().position(|u| u.service == s));
+    let selected = selected.filter(|_| !adjust);
     let (send, receive) = mpsc::channel();
     let app = Box::new(RefCell::new(App {
+        adjusting: adjust,
+        top_offset: state.top_offset.unwrap_or(super::DEFAULT_TOP_OFFSET),
+        drag: None,
         state,
         services,
         renderer,
@@ -539,6 +671,10 @@ pub fn run(
             return Err(e);
         }
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if adjust {
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+        }
         SetTimer(hwnd, REFRESH, 30000, None);
         SetTimer(hwnd, KEYBOARD, 100, None);
         app.borrow().refresh(hwnd);
@@ -555,7 +691,7 @@ pub fn run(
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        app.borrow().save();
+        app.borrow_mut().save();
     }
     if let Some(e) = app.borrow_mut().error.take() {
         Err(e)

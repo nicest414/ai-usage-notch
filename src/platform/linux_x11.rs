@@ -2,7 +2,7 @@ use super::{
     AppArgs,
     desktop::{Desktop, hit, input_runs},
 };
-use crate::{model::DockSide, render::Action};
+use crate::model::DockSide;
 use std::{thread, time::Duration};
 use x11rb::{
     connection::{Connection, RequestConnection},
@@ -49,6 +49,40 @@ fn monitors<C: Connection>(conn: &C, screen: &Screen) -> Vec<Monitor> {
         });
     }
     displays
+}
+
+/// EWMH work area accounts for panels and docks; fall back to the monitor bounds.
+fn work_area<C: Connection>(conn: &C, root: Window, m: Monitor) -> Monitor {
+    let read = |name: &[u8]| -> Option<Vec<u32>> {
+        let atom = conn.intern_atom(false, name).ok()?.reply().ok()?.atom;
+        let property = conn
+            .get_property(false, root, atom, AtomEnum::CARDINAL, 0, 4096)
+            .ok()?
+            .reply()
+            .ok()?;
+        Some(property.value32()?.collect())
+    };
+    let desktop = read(b"_NET_CURRENT_DESKTOP")
+        .and_then(|v| v.first().copied())
+        .unwrap_or(0) as usize;
+    if let Some(values) = read(b"_NET_WORKAREA") {
+        if let Some(area) = values
+            .get(desktop.saturating_mul(4)..)
+            .and_then(|v| v.get(..4))
+        {
+            let top = i64::from(m.y).max(i64::from(area[1] as i32));
+            let bottom = (i64::from(m.y) + i64::from(m.height))
+                .min(i64::from(area[1] as i32) + i64::from(area[3]));
+            if bottom > top {
+                return Monitor {
+                    y: top as i32,
+                    height: (bottom - top) as u16,
+                    ..m
+                };
+            }
+        }
+    }
+    m
 }
 
 pub fn run(args: AppArgs) -> Result<(), String> {
@@ -111,7 +145,13 @@ fn run_x11(args: AppArgs) -> Result<(), Box<dyn std::error::Error>> {
             .border_pixel(0)
             .colormap(colormap)
             .override_redirect(1)
-            .event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS),
+            .event_mask(
+                EventMask::EXPOSURE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE
+                    | EventMask::POINTER_MOTION
+                    | EventMask::KEY_PRESS,
+            ),
     )?
     .check()?;
     conn.change_property8(
@@ -133,9 +173,20 @@ fn run_x11(args: AppArgs) -> Result<(), Box<dyn std::error::Error>> {
         .chunks(mapping.keysyms_per_keycode as usize)
         .position(|keys| keys.contains(&0xff1b))
         .map(|i| setup.min_keycode + i as u8);
+    let enter = mapping
+        .keysyms
+        .chunks(mapping.keysyms_per_keycode as usize)
+        .enumerate()
+        .filter(|(_, keys)| keys.contains(&0xff0d) || keys.contains(&0xff8d))
+        .map(|(i, _)| setup.min_keycode + i as u8)
+        .collect::<Vec<_>>();
     let mut app = Desktop::new(args, displays.len());
+    let mut drag: Option<(i16, f32)> = None;
     let mut frame = app.frame(1.0);
     conn.map_window(window)?.check()?;
+    if app.adjusting {
+        conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
+    }
     while !app.quit {
         while let Some(event) = conn.poll_for_event()? {
             match event {
@@ -143,12 +194,39 @@ fn run_x11(args: AppArgs) -> Result<(), Box<dyn std::error::Error>> {
                 Event::ButtonPress(e) => {
                     conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
                     if e.detail == 1 {
-                        if let Some(action) = hit(&frame, e.event_x as f32, e.event_y as f32) {
+                        if app.adjusting {
+                            // X11 implicitly grabs the pointer until ButtonRelease, even outside the input shape.
+                            drag = Some((e.root_y, app.top_offset));
+                        } else if let Some(action) = hit(&frame, e.event_x as f32, e.event_y as f32)
+                        {
                             app.action(action, displays.len());
                         }
                     } else if e.detail == 3 {
-                        app.action(Action::Side, displays.len());
+                        drag = None;
+                        app.toggle_adjusting();
                     }
+                }
+                Event::MotionNotify(e) => {
+                    if let Some((start_y, offset)) = drag {
+                        let m = work_area(&conn, screen.root, displays[app.monitor]);
+                        app.set_top_offset(
+                            offset + (i32::from(e.root_y) - i32::from(start_y)) as f32,
+                            f32::from(m.height),
+                            frame.pixmap.height() as f32,
+                        );
+                    }
+                }
+                Event::ButtonRelease(e) if e.detail == 1 => {
+                    if drag.take().is_some() {
+                        app.save();
+                    }
+                }
+                Event::KeyPress(e)
+                    if app.adjusting && (Some(e.detail) == escape || enter.contains(&e.detail)) =>
+                {
+                    drag = None;
+                    app.toggle_adjusting();
+                    conn.ungrab_pointer(x11rb::CURRENT_TIME)?;
                 }
                 Event::KeyPress(e) if Some(e.detail) == escape => app.quit = true,
                 Event::DestroyNotify(_) => app.quit = true,
@@ -165,7 +243,7 @@ fn run_x11(args: AppArgs) -> Result<(), Box<dyn std::error::Error>> {
         });
         if app.dirty {
             frame = app.frame(1.0);
-            let m = displays[app.monitor];
+            let m = work_area(&conn, screen.root, displays[app.monitor]);
             let width = frame.pixmap.width();
             let height = frame.pixmap.height();
             let x = m.x
@@ -174,7 +252,8 @@ fn run_x11(args: AppArgs) -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     0
                 };
-            let y = m.y + (i32::from(m.height) - height as i32) / 2;
+            app.set_top_offset(app.top_offset, f32::from(m.height), height as f32);
+            let y = m.y + app.top_offset.round() as i32;
             conn.configure_window(
                 window,
                 &ConfigureWindowAux::new()
