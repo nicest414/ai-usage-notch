@@ -166,7 +166,7 @@ impl Desktop {
         self.save();
         self.dirty = true;
     }
-    pub fn frame(&self, scale: f32) -> Frame {
+    pub fn frame(&self, scale: f32, notch_shift_y: f32) -> Frame {
         self.args.renderer.render(
             &self.args.state.visible(&self.args.services),
             self.args.state.side,
@@ -174,6 +174,7 @@ impl Desktop {
             self.pinned,
             scale,
             self.adjusting,
+            notch_shift_y,
         )
     }
 }

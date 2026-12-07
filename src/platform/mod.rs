@@ -16,6 +16,28 @@ pub fn clamp_top_offset(offset: f32, work_logical_h: f32, window_logical_h: f32)
     offset.clamp(min, max)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DockPlacement {
+    /// Window Y relative to the work area, clamped inside its vertical bounds.
+    pub window_top: f32,
+    /// Notch and ring translation within the clipped canvas.
+    pub notch_shift_y: f32,
+}
+
+pub fn resolve_dock_placement(
+    offset: f32,
+    work_logical_h: f32,
+    window_logical_h: f32,
+) -> DockPlacement {
+    let clamped = clamp_top_offset(offset, work_logical_h, window_logical_h);
+    let win_max = (work_logical_h - window_logical_h).max(0.0);
+    let window_top = clamped.clamp(0.0, win_max);
+    DockPlacement {
+        window_top,
+        notch_shift_y: clamped - window_top,
+    }
+}
+
 #[cfg(any(unix, test))]
 #[cfg_attr(test, allow(dead_code))]
 mod desktop;
@@ -58,6 +80,32 @@ pub fn run(args: AppArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_placement_keeps_window_inside_work_area() {
+        for (offset, window_top, notch_shift_y) in [
+            (140.0, 140.0, 0.0),
+            (-100.0, 0.0, -24.0),
+            (-24.0, 0.0, -24.0),
+            (-10.0, 0.0, -10.0),
+            (872.0, 872.0, 0.0),
+            (890.0, 872.0, 18.0),
+            (906.0, 872.0, 34.0),
+            (1000.0, 872.0, 34.0),
+        ] {
+            let placement = resolve_dock_placement(offset, 1080.0, 208.0);
+            assert_eq!(placement.window_top, window_top);
+            assert_eq!(placement.notch_shift_y, notch_shift_y);
+        }
+        for work_h in [100.0, 180.0, 208.0] {
+            let placement = resolve_dock_placement(1000.0, work_h, 208.0);
+            assert_eq!(placement.window_top, 0.0);
+            assert_eq!(
+                placement.notch_shift_y,
+                clamp_top_offset(1000.0, work_h, 208.0)
+            );
+        }
+    }
 
     #[test]
     fn position_allows_top_and_bottom_overhang() {

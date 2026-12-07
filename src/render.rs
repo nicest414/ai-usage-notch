@@ -280,6 +280,7 @@ impl Renderer {
         pinned: bool,
         scale: f32,
         adjusting: bool,
+        notch_shift_y: f32,
     ) -> Frame {
         let scale = if scale.is_finite() {
             scale.clamp(0.5, 8.0)
@@ -293,9 +294,10 @@ impl Renderer {
         };
         let mut hits = Vec::new();
         // Draw one path and reflect only its geometry; text/icons remain upright.
-        let notch_top = (h - (48.0 + usage.len() as f32 * 80.0)) / 2.0;
+        let inset = (h - (48.0 + usage.len() as f32 * 80.0)) / 2.0;
+        let notch_top = inset + notch_shift_y;
         let mut b = PathBuilder::new();
-        let bottom = h - notch_top;
+        let bottom = h - inset + notch_shift_y;
         b.move_to(360.0, notch_top - 16.0);
         b.quad_to(360.0, notch_top, 344.0, notch_top);
         b.line_to(314.0, notch_top);
@@ -330,7 +332,10 @@ impl Renderer {
         }
         let cx = if side == DockSide::Right { 328.0 } else { 32.0 };
         if adjusting {
-            for (y, direction) in [(notch_top + 5.0, 1.0), (bottom - 5.0, -1.0)] {
+            for (y, direction) in [
+                ((notch_top + 5.0).max(8.0), 1.0),
+                ((bottom - 5.0).min(h - 8.0), -1.0),
+            ] {
                 let mut handle = PathBuilder::new();
                 handle.move_to(cx, y);
                 handle.line_to(cx - 4.0, y + direction * 5.0);
@@ -394,7 +399,9 @@ impl Renderer {
             let u = &usage[index];
             let cy = notch_top + 38.0 + index as f32 * 80.0;
             let x = if side == DockSide::Right { 8.0 } else { 80.0 };
-            let y = (cy - 58.0).clamp(8.0, h - 192.0);
+            let card_h = 184.0;
+            let y = (cy - 58.0).clamp(8.0, (h - card_h - 8.0).max(8.0));
+            let tip_y = cy.clamp(y + 18.0, y + card_h - 18.0);
             c.rect(x - 1.0, y - 1.0, 273.0, 186.0, 15.0, [49, 54, 65]);
             c.rect(x, y, 271.0, 184.0, 14.0, [19, 22, 29]);
             let edge = if side == DockSide::Right {
@@ -404,9 +411,9 @@ impl Renderer {
             };
             let tip = if side == DockSide::Right { 297.0 } else { 63.0 };
             let mut b = PathBuilder::new();
-            b.move_to(edge, cy - 9.0);
-            b.line_to(tip, cy);
-            b.line_to(edge, cy + 9.0);
+            b.move_to(edge, tip_y - 9.0);
+            b.line_to(tip, tip_y);
+            b.line_to(edge, tip_y + 9.0);
             b.close();
             c.fill(b.finish().unwrap(), [19, 22, 29]);
             hits.push(HitBox {
@@ -418,7 +425,7 @@ impl Renderer {
             });
             hits.push(HitBox {
                 x: edge.min(tip),
-                y: cy - 9.0,
+                y: tip_y - 9.0,
                 w: (edge - tip).abs(),
                 h: 18.0,
                 action: Action::Card,
@@ -581,14 +588,131 @@ mod tests {
     use crate::model::visible_usages;
 
     #[test]
+    fn bottom_docked_card_and_last_detail_are_fully_visible() {
+        let r = Renderer::new().expect("system font");
+        for n in [1, 2, 3] {
+            let mut codex = AiUsage::unavailable(AiService::Codex);
+            codex.has_data = true;
+            codex.secondary.percent = 67;
+            codex.secondary.detail_text = "67% Left".into();
+            let usage = vec![codex; n];
+            for side in [DockSide::Left, DockSide::Right] {
+                for scale in [1.0, 1.25, 1.5, 2.0] {
+                    let frame = r.render(&usage, side, Some(n - 1), true, scale, false, 34.0);
+                    let card = frame
+                        .hits
+                        .iter()
+                        .find(|h| h.action == Action::Card)
+                        .unwrap();
+                    assert!(card.y >= 8.0);
+                    assert_eq!(card.y + card.h, height(n) - 8.0);
+                    for hit in frame
+                        .hits
+                        .iter()
+                        .filter(|h| !matches!(h.action, Action::Ring(_)))
+                    {
+                        assert!(hit.y >= card.y && hit.y + hit.h <= card.y + card.h);
+                    }
+                    // Card content stays fixed while the pointer follows the shifted ring.
+                    let normal = r.render(&usage, side, Some(n - 1), true, scale, false, 0.0);
+                    for y in
+                        ((card.y + 15.0) * scale) as u32..((card.y + card.h - 15.0) * scale) as u32
+                    {
+                        for x in ((card.x + 2.0) * scale) as u32
+                            ..((card.x + card.w - 2.0) * scale) as u32
+                        {
+                            assert_eq!(frame.pixmap.pixel(x, y), normal.pixmap.pixel(x, y));
+                        }
+                    }
+                    // Rasterize the last line independently to verify every text pixel survives.
+                    let mut expected = Canvas {
+                        pix: Pixmap::new(frame.pixmap.width(), frame.pixmap.height() + 64).unwrap(),
+                        scale,
+                    };
+                    expected.pix.fill(Color::from_rgba8(19, 22, 29, 255));
+                    let background = expected.pix.pixel(0, 0).unwrap();
+                    expected.text(
+                        &r.regular,
+                        "67% Left",
+                        card.x + 15.0,
+                        card.y + 161.0,
+                        11.0,
+                        remaining_color(67),
+                    );
+                    let mut text_pixels = 0;
+                    for (i, glyph) in expected.pix.pixels().iter().enumerate() {
+                        if *glyph != background {
+                            let y = i as u32 / expected.pix.width();
+                            assert!(y < frame.pixmap.height());
+                            assert_eq!(
+                                frame.pixmap.pixel(i as u32 % expected.pix.width(), y),
+                                Some(*glyph)
+                            );
+                            text_pixels += 1;
+                        }
+                    }
+                    assert!(text_pixels > 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn docked_notch_rings_labels_and_handles_shift_and_clip() {
+        let r = Renderer::new().expect("system font");
+        for side in [DockSide::Left, DockSide::Right] {
+            for scale in [1.0, 1.5, 2.0] {
+                let usage = vec![AiUsage::unavailable(AiService::Codex); 2];
+                let normal = r.render(&usage, side, None, false, scale, false, 0.0);
+                for shift in [-24.0, 10.0, 34.0] {
+                    let frame = r.render(&usage, side, None, false, scale, false, shift);
+                    for (hit, original) in frame.hits.iter().zip(&normal.hits) {
+                        assert_eq!(hit.y, original.y + shift);
+                    }
+                    // Compare ring/icon/label pixels away from the clipped notch outline.
+                    let cx = if side == DockSide::Left { 32.0 } else { 328.0 };
+                    for cy in [54.0, 134.0] {
+                        for source_y in ((cy - 24.0) * scale) as u32..((cy + 47.0) * scale) as u32 {
+                            let y = source_y as i32 + (shift * scale) as i32;
+                            if !(0..frame.pixmap.height() as i32).contains(&y) {
+                                continue;
+                            }
+                            for x in ((cx - 24.0) * scale) as u32..((cx + 24.0) * scale) as u32 {
+                                assert_eq!(
+                                    frame.pixmap.pixel(x, y as u32),
+                                    normal.pixmap.pixel(x, source_y)
+                                );
+                            }
+                        }
+                    }
+                    let adjusted = r.render(&usage, side, None, false, scale, true, shift);
+                    for y in [
+                        (16.0 + shift + 5.0).max(8.0) + 3.0,
+                        (224.0 + shift - 5.0).min(232.0) - 3.0,
+                    ] {
+                        let p = adjusted
+                            .pixmap
+                            .pixel((cx * scale) as u32, (y * scale) as u32)
+                            .unwrap();
+                        assert_eq!(
+                            (p.red(), p.green(), p.blue(), p.alpha()),
+                            (56, 189, 248, 255)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn adjusting_suppresses_card_and_draws_cyan_handles_and_edge() {
         let r = Renderer::new().expect("system font");
         for n in [1, 2, 3] {
             let usage = vec![AiUsage::unavailable(AiService::Codex); n];
             for side in [DockSide::Left, DockSide::Right] {
                 for scale in [1.0, 1.5, 2.0] {
-                    let frame = r.render(&usage, side, Some(0), true, scale, true);
-                    let closed = r.render(&usage, side, None, false, scale, true);
+                    let frame = r.render(&usage, side, Some(0), true, scale, true, 0.0);
+                    let closed = r.render(&usage, side, None, false, scale, true, 0.0);
                     assert_eq!(frame.pixmap.data(), closed.pixmap.data());
                     assert!(
                         frame
@@ -644,7 +768,7 @@ mod tests {
             let visible = visible_usages(&usages);
             let n = available.max(1);
             for side in [DockSide::Left, DockSide::Right] {
-                let frame = r.render(&visible, side, Some(n - 1), false, 1.0, false);
+                let frame = r.render(&visible, side, Some(n - 1), false, 1.0, false, 0.0);
                 assert_eq!(frame.pixmap.height(), height(n) as u32);
                 let rings: Vec<_> = frame
                     .hits
@@ -685,7 +809,7 @@ mod tests {
                 u.has_data = has_data;
                 u.current.percent = percent;
                 u.secondary.percent = 99;
-                let frame = r.render(&[u], side, None, false, 1.0, false);
+                let frame = r.render(&[u], side, None, false, 1.0, false, 0.0);
                 let cy = (height(1) - 128.0) / 2.0 + 38.0;
                 let mut expected = Canvas {
                     pix: Pixmap::new(360, 208).unwrap(),
@@ -728,7 +852,7 @@ mod tests {
         for side in [DockSide::Right, DockSide::Left] {
             for selected in [None, Some(0), Some(1)] {
                 for scale in [1.0, 1.5, 2.0] {
-                    let frame = r.render(&usage, side, selected, true, scale, false);
+                    let frame = r.render(&usage, side, selected, true, scale, false, 0.0);
                     assert_eq!(frame.pixmap.width(), (360.0 * scale) as u32);
                     assert_eq!(frame.pixmap.height(), (240.0 * scale) as u32);
                     assert!(frame.pixmap.data().iter().any(|x| *x != 0));
@@ -754,7 +878,7 @@ mod tests {
                 })
                 .collect();
             for side in [DockSide::Left, DockSide::Right] {
-                let frame = r.render(&usage, side, Some(n - 1), false, 1.0, false);
+                let frame = r.render(&usage, side, Some(n - 1), false, 1.0, false, 0.0);
                 for action in [
                     Action::Refresh,
                     Action::Side,

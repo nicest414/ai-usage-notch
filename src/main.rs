@@ -13,6 +13,7 @@ struct Options {
     side: Option<DockSide>,
     monitor: Option<usize>,
     screenshot: Option<std::path::PathBuf>,
+    notch_shift: f32,
 }
 impl Options {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, String> {
@@ -38,6 +39,12 @@ impl Options {
                     v.parse()
                         .map_err(|_| "--monitor expects a zero-based index")?,
                 );
+            } else if let Some(v) = arg.strip_prefix("--notch-shift=") {
+                o.notch_shift = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (-24.0..=34.0).contains(v))
+                    .ok_or("--notch-shift expects a finite value from -24 to 34")?;
             } else if let Some(v) = arg.strip_prefix("--screenshot=") {
                 if v.is_empty() {
                     return Err("Empty screenshot path".into());
@@ -46,6 +53,9 @@ impl Options {
             } else {
                 return Err(format!("Unknown argument: {arg}"));
             }
+        }
+        if o.notch_shift != 0.0 && o.screenshot.is_none() {
+            return Err("--notch-shift requires --screenshot=<path>".into());
         }
         Ok(o)
     }
@@ -86,6 +96,7 @@ fn run() -> Result<(), String> {
                 selected.is_some(),
                 scale,
                 options.adjust,
+                options.notch_shift,
             )
             .pixmap
             .save_png(path)
@@ -125,6 +136,37 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_shift_supports_dock_edges_and_validates_values() {
+        for (value, expected) in [("34", 34.0), ("-24", -24.0), ("0", 0.0)] {
+            let options = Options::parse(
+                [
+                    format!("--notch-shift={value}"),
+                    "--screenshot=bottom.png".into(),
+                    "--open=codex".into(),
+                    "--adjust".into(),
+                ]
+                .into_iter(),
+            )
+            .unwrap();
+            assert_eq!(options.notch_shift, expected);
+            assert!(options.adjust);
+        }
+        for value in ["NaN", "inf", "-25", "35", "abc"] {
+            assert!(
+                Options::parse(
+                    [
+                        format!("--notch-shift={value}"),
+                        "--screenshot=bottom.png".into()
+                    ]
+                    .into_iter()
+                )
+                .is_err()
+            );
+        }
+        assert!(Options::parse(["--notch-shift=34".into()].into_iter()).is_err());
+    }
 
     #[test]
     fn adjust_flag_is_optional_and_composes_with_open() {

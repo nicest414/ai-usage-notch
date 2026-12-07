@@ -182,7 +182,16 @@ fn run_x11(args: AppArgs) -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Vec<_>>();
     let mut app = Desktop::new(args, displays.len());
     let mut drag: Option<(i16, f32)> = None;
-    let mut frame = app.frame(1.0);
+    let m = work_area(&conn, screen.root, displays[app.monitor]);
+    let mut frame = app.frame(
+        1.0,
+        super::resolve_dock_placement(
+            app.top_offset,
+            f32::from(m.height),
+            crate::render::height(app.args.state.visible(&app.args.services).len()),
+        )
+        .notch_shift_y,
+    );
     conn.map_window(window)?.check()?;
     if app.adjusting {
         conn.set_input_focus(InputFocus::POINTER_ROOT, window, x11rb::CURRENT_TIME)?;
@@ -242,8 +251,12 @@ fn run_x11(args: AppArgs) -> Result<(), Box<dyn std::error::Error>> {
             None
         });
         if app.dirty {
-            frame = app.frame(1.0);
             let m = work_area(&conn, screen.root, displays[app.monitor]);
+            let win_h = crate::render::height(app.args.state.visible(&app.args.services).len());
+            app.set_top_offset(app.top_offset, f32::from(m.height), win_h);
+            let placement =
+                super::resolve_dock_placement(app.top_offset, f32::from(m.height), win_h);
+            frame = app.frame(1.0, placement.notch_shift_y);
             let width = frame.pixmap.width();
             let height = frame.pixmap.height();
             let x = m.x
@@ -252,8 +265,7 @@ fn run_x11(args: AppArgs) -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     0
                 };
-            app.set_top_offset(app.top_offset, f32::from(m.height), height as f32);
-            let y = m.y + app.top_offset.round() as i32;
+            let y = m.y + placement.window_top.round() as i32;
             conn.configure_window(
                 window,
                 &ConfigureWindowAux::new()

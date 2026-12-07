@@ -95,11 +95,10 @@ fn placement(m: Monitor, side: DockSide, h: f64, top_offset: f32) -> NSRect {
             x,
             m.work.origin.y + m.work.size.height
                 - h
-                - f64::from(super::clamp_top_offset(
-                    top_offset,
-                    m.work.size.height as f32,
-                    h as f32,
-                )),
+                - f64::from(
+                    super::resolve_dock_placement(top_offset, m.work.size.height as f32, h as f32)
+                        .window_top,
+                ),
         ),
         NSSize::new(f64::from(WIDTH), h),
     )
@@ -135,6 +134,15 @@ mod tests {
         assert_eq!(rect.origin.x, -360.0);
         assert_eq!(rect.origin.y, -378.0);
         assert_eq!(placement(m, DockSide::Left, 208.0, 140.0).origin.x, -1920.0);
+        assert_eq!(
+            placement(m, DockSide::Right, 208.0, 10000.0).origin.y,
+            m.work.origin.y
+        );
+        let top = placement(m, DockSide::Right, 208.0, -24.0);
+        assert_eq!(
+            top.origin.y + top.size.height,
+            m.work.origin.y + m.work.size.height
+        );
         let mut pixmap = tiny_skia::Pixmap::new(720, 416).unwrap();
         pixmap.data_mut()[(20 * 720 + 40) * 4 + 3] = 255;
         let frame = Frame {
@@ -266,7 +274,15 @@ pub fn run(args: AppArgs) -> Result<(), String> {
             window.makeKeyWindow();
         }
         application.finishLaunching();
-        let mut frame = app.frame(scale);
+        let mut frame = app.frame(
+            scale,
+            super::resolve_dock_placement(
+                app.top_offset,
+                displays[app.monitor].work.size.height as f32,
+                h as f32,
+            )
+            .notch_shift_y,
+        );
         while !app.quit {
             let result: Result<(), String> = autoreleasepool(|_| {
                 let (hover, visible) = cursor(&frame, rect, scale);
@@ -286,7 +302,15 @@ pub fn run(args: AppArgs) -> Result<(), String> {
                         h,
                         app.top_offset,
                     );
-                    frame = app.frame(scale);
+                    frame = app.frame(
+                        scale,
+                        super::resolve_dock_placement(
+                            app.top_offset,
+                            displays[app.monitor].work.size.height as f32,
+                            h as f32,
+                        )
+                        .notch_shift_y,
+                    );
                     let png = frame.pixmap.encode_png().map_err(|e| e.to_string())?;
                     let data = NSData::with_bytes(&png);
                     let image = NSImage::initWithData(NSImage::alloc(), &data)

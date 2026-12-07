@@ -135,7 +135,12 @@ impl App {
                 (m.work.bottom - m.work.top) as f32 / self.scale,
                 frame.pixmap.height() as f32 / self.scale,
             );
-            let y = m.work.top + (self.top_offset * self.scale).round() as i32;
+            let placement = super::resolve_dock_placement(
+                self.top_offset,
+                (m.work.bottom - m.work.top) as f32 / self.scale,
+                frame.pixmap.height() as f32 / self.scale,
+            );
+            let y = m.work.top + (placement.window_top * self.scale).round() as i32;
             unsafe {
                 SetWindowPos(
                     hwnd,
@@ -178,6 +183,10 @@ impl App {
             .ok_or("No display monitor")?;
         self.scale = monitor.dpi as f32 / 96.0;
         let usage = self.state.visible(&self.services);
+        let work_h = (monitor.work.bottom - monitor.work.top) as f32 / self.scale;
+        let win_h = crate::render::height(usage.len());
+        self.top_offset = super::clamp_top_offset(self.top_offset, work_h, win_h);
+        let placement = super::resolve_dock_placement(self.top_offset, work_h, win_h);
         let frame = self.renderer.render(
             &usage,
             self.state.side,
@@ -185,6 +194,7 @@ impl App {
             self.pinned,
             self.scale,
             self.adjusting,
+            placement.notch_shift_y,
         );
         let width = frame.pixmap.width() as i32;
         let height = frame.pixmap.height() as i32;
@@ -192,12 +202,7 @@ impl App {
             DockSide::Right => monitor.rect.right - width,
             DockSide::Left => monitor.rect.left,
         };
-        self.top_offset = super::clamp_top_offset(
-            self.top_offset,
-            (monitor.work.bottom - monitor.work.top) as f32 / self.scale,
-            height as f32 / self.scale,
-        );
-        let y = monitor.work.top + (self.top_offset * self.scale).round() as i32;
+        let y = monitor.work.top + (placement.window_top * self.scale).round() as i32;
         unsafe {
             let screen = GetDC(null_mut());
             if screen.is_null() {
@@ -469,6 +474,7 @@ unsafe extern "system" fn window_proc(
                         if GetCursorPos(&mut p) != 0 {
                             app.top_offset = start_offset + (p.y - start_y) as f32 / app.scale;
                             app.apply_bounds(hwnd);
+                            app.draw(hwnd);
                         }
                     }
                     return 0;
@@ -567,6 +573,7 @@ unsafe extern "system" fn window_proc(
                     VK_UP | VK_DOWN => {
                         app.top_offset += if wparam as u16 == VK_UP { -10.0 } else { 10.0 };
                         app.apply_bounds(hwnd);
+                        app.draw(hwnd);
                         app.save();
                     }
                     VK_RETURN | VK_ESCAPE => {
