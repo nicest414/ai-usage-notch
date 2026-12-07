@@ -62,9 +62,10 @@ fn run() -> Result<(), String> {
     let renderer = render::Renderer::new()?;
     if let Some(path) = options.screenshot {
         state.merge(services.iter().copied().map(providers::fetch).collect());
+        let usages = state.visible(&services);
         let selected = options
             .open
-            .and_then(|s| services.iter().position(|v| *v == s));
+            .and_then(|s| usages.iter().position(|u| u.service == s));
         #[cfg(not(windows))]
         let scale = 1.0;
         #[cfg(windows)]
@@ -75,13 +76,7 @@ fn run() -> Result<(), String> {
                 .map_or(1.0, |m| m.dpi as f32 / 96.0)
         };
         renderer
-            .render(
-                &state.visible(&services),
-                state.side,
-                selected,
-                selected.is_some(),
-                scale,
-            )
+            .render(&usages, state.side, selected, selected.is_some(), scale)
             .pixmap
             .save_png(path)
             .map_err(|e| e.to_string())?;

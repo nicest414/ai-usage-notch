@@ -338,13 +338,22 @@ impl Renderer {
                 );
             }
             c.icon(u.service, cx, cy, 10.0);
+            let label = if u.has_data {
+                format!("{}%", u.current.percent)
+            } else {
+                "--".into()
+            };
+            let label_width: f32 = label
+                .chars()
+                .map(|ch| self.bold.metrics(ch, 12.0).advance_width)
+                .sum();
             c.text(
-                &self.regular,
-                if u.has_data { u.name.as_str() } else { "--" },
-                cx - if u.has_data { 17.0 } else { 6.0 },
+                &self.bold,
+                &label,
+                cx - label_width / 2.0,
                 cy + 43.0,
-                10.0,
-                MUTED,
+                12.0,
+                [255, 255, 255],
             );
             hits.push(HitBox {
                 x: cx - 28.0,
@@ -542,6 +551,94 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::visible_usages;
+
+    #[test]
+    fn filtered_layout_and_hitboxes_resize_with_available_services() {
+        let r = Renderer::new().expect("system font");
+        let mut usages: Vec<_> = [AiService::Gemini, AiService::Codex, AiService::Claude]
+            .into_iter()
+            .map(AiUsage::unavailable)
+            .collect();
+        for available in [0, 1, 2, 3] {
+            for (i, u) in usages.iter_mut().enumerate() {
+                u.has_data = i < available;
+            }
+            let visible = visible_usages(&usages);
+            let n = available.max(1);
+            for side in [DockSide::Left, DockSide::Right] {
+                let frame = r.render(&visible, side, Some(n - 1), false, 1.0);
+                assert_eq!(frame.pixmap.height(), height(n) as u32);
+                let rings: Vec<_> = frame
+                    .hits
+                    .iter()
+                    .filter(|h| matches!(h.action, Action::Ring(_)))
+                    .collect();
+                assert_eq!(rings.len(), n);
+                for (i, h) in rings.iter().enumerate() {
+                    assert_eq!(h.action, Action::Ring(i));
+                    assert!(h.y >= 0.0 && h.y + h.h <= height(n));
+                    assert!(h.contains(h.x + h.w / 2.0, h.y + h.h / 2.0));
+                }
+                if n == 2 {
+                    assert_eq!(frame.pixmap.height(), 240);
+                    let x = if side == DockSide::Left { 32 } else { 328 };
+                    assert_eq!(frame.pixmap.pixel(x, 14).unwrap().alpha(), 0);
+                    assert_eq!(frame.pixmap.pixel(x, 17).unwrap().alpha(), 255);
+                    assert_eq!(frame.pixmap.pixel(x, 223).unwrap().alpha(), 255);
+                    assert_eq!(frame.pixmap.pixel(x, 226).unwrap().alpha(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ring_labels_draw_centered_white_current_percent_or_placeholder() {
+        let r = Renderer::new().expect("system font");
+        for side in [DockSide::Left, DockSide::Right] {
+            let cx = if side == DockSide::Left { 32.0 } else { 328.0 };
+            for (has_data, percent, label) in [
+                (true, 0, "0%"),
+                (true, 62, "62%"),
+                (true, 28, "28%"),
+                (true, 100, "100%"),
+                (false, 62, "--"),
+            ] {
+                let mut u = AiUsage::unavailable(AiService::Gemini);
+                u.has_data = has_data;
+                u.current.percent = percent;
+                u.secondary.percent = 99;
+                let frame = r.render(&[u], side, None, false, 1.0);
+                let cy = (height(1) - 128.0) / 2.0 + 38.0;
+                let mut expected = Canvas {
+                    pix: Pixmap::new(360, 208).unwrap(),
+                    scale: 1.0,
+                };
+                expected.pix.fill(Color::from_rgba8(10, 11, 14, 255));
+                let width: f32 = label
+                    .chars()
+                    .map(|ch| r.bold.metrics(ch, 12.0).advance_width)
+                    .sum();
+                expected.text(
+                    &r.bold,
+                    label,
+                    cx - width / 2.0,
+                    cy + 43.0,
+                    12.0,
+                    [255, 255, 255],
+                );
+                let mut bright_pixels = 0;
+                for y in (cy as u32 + 26)..(cy as u32 + 47) {
+                    for x in (cx as u32 - 25)..(cx as u32 + 25) {
+                        let pixel = frame.pixmap.pixel(x, y).unwrap();
+                        assert_eq!(pixel, expected.pix.pixel(x, y).unwrap());
+                        bright_pixels += usize::from(pixel.red() > 100);
+                    }
+                }
+                assert!(bright_pixels > 0);
+            }
+        }
+    }
     #[test]
     fn render_layouts() {
         let Ok(r) = Renderer::new() else {

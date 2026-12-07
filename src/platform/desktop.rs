@@ -2,7 +2,7 @@
 use super::AppArgs;
 use crate::{
     cache,
-    model::{AiUsage, DockSide},
+    model::{AiUsage, DockSide, remap_selection},
     providers,
     render::{Action, Frame},
 };
@@ -31,9 +31,12 @@ pub struct Desktop {
 }
 impl Desktop {
     pub fn new(args: AppArgs, monitors: usize) -> Self {
-        let selected = args
-            .open
-            .and_then(|s| args.services.iter().position(|v| *v == s));
+        let selected = args.open.and_then(|s| {
+            args.state
+                .visible(&args.services)
+                .iter()
+                .position(|u| u.service == s)
+        });
         let monitor = args
             .state
             .monitor_index
@@ -78,6 +81,7 @@ impl Desktop {
         });
     }
     pub fn tick(&mut self, hit: Option<Action>) {
+        let old = self.args.state.visible(&self.args.services);
         while let Ok(updates) = self.rx.try_recv() {
             self.args.state.merge(updates);
             self.save();
@@ -88,6 +92,18 @@ impl Desktop {
             self.refresh();
             self.refreshed = Instant::now();
             self.dirty = true;
+        }
+        let new = self.args.state.visible(&self.args.services);
+        let changed = old
+            .iter()
+            .map(|u| u.service)
+            .ne(new.iter().map(|u| u.service));
+        if changed {
+            self.selected = remap_selection(&old, &new, self.selected);
+            self.pending = remap_selection(&old, &new, self.pending);
+            self.pinned &= self.selected.is_some();
+            self.hover_since = Instant::now();
+            return; // The caller's hit belongs to the previous frame.
         }
         if !self.pinned {
             let next = match hit {

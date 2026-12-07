@@ -117,6 +117,21 @@ impl AiUsage {
         }
     }
 }
+/// Keep an interactive placeholder until at least one service has quota data.
+pub fn visible_usages(usages: &[AiUsage]) -> Vec<AiUsage> {
+    let available: Vec<_> = usages.iter().filter(|u| u.has_data).cloned().collect();
+    if available.is_empty() {
+        usages.first().cloned().into_iter().collect()
+    } else {
+        available
+    }
+}
+
+pub fn remap_selection(old: &[AiUsage], new: &[AiUsage], index: Option<usize>) -> Option<usize> {
+    let service = old.get(index?)?.service;
+    new.iter().position(|u| u.service == service)
+}
+
 pub fn remaining_color(percent: u8) -> [u8; 3] {
     match percent {
         60..=255 => [0x1c, 0xd7, 0x60],
@@ -127,6 +142,36 @@ pub fn remaining_color(percent: u8) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visibility_filters_unavailable_services_and_preserves_order() {
+        let mut gemini = AiUsage::unavailable(AiService::Gemini);
+        gemini.has_data = true;
+        let mut codex = AiUsage::unavailable(AiService::Codex);
+        codex.has_data = true;
+        let usages = vec![AiUsage::unavailable(AiService::Claude), gemini, codex];
+        let visible = visible_usages(&usages);
+        assert_eq!(
+            visible.iter().map(|u| u.service).collect::<Vec<_>>(),
+            vec![AiService::Gemini, AiService::Codex]
+        );
+        assert!(visible.iter().all(|u| u.has_data));
+        assert_eq!(remap_selection(&usages, &visible, Some(2)), Some(1));
+        assert_eq!(remap_selection(&usages, &visible, Some(0)), None);
+        assert_eq!(remap_selection(&usages, &visible, Some(99)), None);
+    }
+    #[test]
+    fn visibility_keeps_only_first_placeholder_when_all_unavailable() {
+        let usages = vec![
+            AiUsage::unavailable(AiService::Gemini),
+            AiUsage::unavailable(AiService::Codex),
+            AiUsage::unavailable(AiService::Claude),
+        ];
+        let visible = visible_usages(&usages);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].service, AiService::Gemini);
+        assert!(!visible[0].has_data);
+        assert!(visible_usages(&[]).is_empty());
+    }
     #[test]
     fn colors() {
         for p in [0, 30] {

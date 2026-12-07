@@ -202,7 +202,7 @@ pub fn run(args: AppArgs) -> Result<(), String> {
         }
         let mut app = Desktop::new(args, displays.len());
         let mut scale = displays[app.monitor].scale;
-        let h = f64::from(height(app.args.services.len()));
+        let h = f64::from(height(app.args.state.visible(&app.args.services).len()));
         let mut rect = placement(displays[app.monitor], app.args.state.side, h);
         let allocated = NotchWindow::alloc(mtm).set_ivars(());
         let window: Retained<NotchWindow> = unsafe {
@@ -235,6 +235,7 @@ pub fn run(args: AppArgs) -> Result<(), String> {
                 app.tick(hover);
                 if app.dirty {
                     scale = displays[app.monitor].scale;
+                    let h = f64::from(height(app.args.state.visible(&app.args.services).len()));
                     rect = placement(displays[app.monitor], app.args.state.side, h);
                     frame = app.frame(scale);
                     let png = frame.pixmap.encode_png().map_err(|e| e.to_string())?;

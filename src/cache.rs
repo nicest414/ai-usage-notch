@@ -1,4 +1,4 @@
-use crate::model::{AiService, AiUsage, DockSide};
+use crate::model::{AiService, AiUsage, DockSide, visible_usages};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -70,7 +70,7 @@ impl State {
         }
     }
     pub fn visible(&self, services: &[AiService]) -> Vec<AiUsage> {
-        services
+        let usages: Vec<_> = services
             .iter()
             .map(|s| {
                 self.usage
@@ -79,7 +79,8 @@ impl State {
                     .cloned()
                     .unwrap_or_else(|| AiUsage::unavailable(*s))
             })
-            .collect()
+            .collect();
+        visible_usages(&usages)
     }
 }
 pub fn path() -> PathBuf {
@@ -119,6 +120,16 @@ mod tests {
         assert_eq!(loaded.usage[0].current.percent, 76);
         assert_eq!(loaded.side, DockSide::Left);
         assert_eq!(loaded.monitor_index, Some(2));
+        let visible = loaded.visible(&[AiService::Gemini, AiService::Codex, AiService::Claude]);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].service, AiService::Codex);
+        assert_eq!(visible[0].current.percent, 76);
+        assert_eq!(
+            State::default()
+                .visible(&[AiService::Gemini, AiService::Codex])
+                .len(),
+            1
+        );
         fs::remove_file(path).unwrap();
     }
 }

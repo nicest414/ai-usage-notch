@@ -1,6 +1,6 @@
 use crate::{
     cache::{self, State},
-    model::{AiService, DockSide},
+    model::{AiService, DockSide, remap_selection},
     providers,
     render::{Action, Frame, Renderer},
 };
@@ -358,8 +358,23 @@ unsafe extern "system" fn window_proc(
         let app = &mut *guard;
         match msg {
             UPDATED => {
+                let old = app.state.visible(&app.services);
                 while let Ok(updates) = app.receive.try_recv() {
                     app.state.merge(updates);
+                }
+                let new = app.state.visible(&app.services);
+                app.selected = remap_selection(&old, &new, app.selected);
+                app.pending = remap_selection(&old, &new, app.pending);
+                app.pinned &= app.selected.is_some();
+                if old
+                    .iter()
+                    .map(|u| u.service)
+                    .ne(new.iter().map(|u| u.service))
+                {
+                    KillTimer(hwnd, HOVER);
+                    if !app.pinned {
+                        SetTimer(hwnd, HOVER, 220, None);
+                    }
                 }
                 app.save();
                 app.draw(hwnd);
@@ -469,7 +484,7 @@ pub fn run(
         return Err("No monitors found".into());
     }
     let monitor = selected_monitor(&state, &monitors);
-    let selected = open.and_then(|s| services.iter().position(|x| *x == s));
+    let selected = open.and_then(|s| state.visible(&services).iter().position(|u| u.service == s));
     let (send, receive) = mpsc::channel();
     let app = Box::new(RefCell::new(App {
         state,
