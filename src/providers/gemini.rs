@@ -183,13 +183,17 @@ mod tests {
         assert_eq!(u.current.percent, 76);
         assert_eq!(u.secondary.percent, 21);
         assert_eq!(u.current.reset, "Resets in 2 hr 0 min");
-        assert!(u.secondary.reset.starts_with("Resets "));
+        assert_eq!(u.secondary.reset, "Resets in 2 hr 0 min");
+        let future = (now + chrono::Duration::hours(141)).to_rfc3339();
+        let u = parse(&fixture(0.756, 0.214, &future), now).unwrap();
+        assert_eq!(u.secondary.reset, "Resets in 5 d 21 hr");
         let u = parse(&fixture(0.1, 1.0, "1970-01-01T00:00:00Z"), now).unwrap();
         assert_eq!(u.current.percent, 100);
         assert_eq!(u.current.reset, "Full");
         let u = parse(&fixture(0.1, 0.5, "2020-01-01T00:00:00Z"), now).unwrap();
         assert_eq!(u.current.percent, 100);
         assert_eq!(u.current.reset, "Reset");
+        assert_eq!(u.secondary.reset, "Reset");
     }
     #[test]
     fn errors() {

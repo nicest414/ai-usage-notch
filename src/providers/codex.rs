@@ -123,6 +123,7 @@ mod tests {
         assert_eq!(u.current.percent, 75);
         assert_eq!(u.secondary.percent, 90);
         assert_eq!(u.current.reset, "Resets in 2 hr 0 min");
+        assert_eq!(u.secondary.reset, "Resets in 2 hr 0 min");
         let path = std::env::temp_dir().join(format!("notch-jsonl-{}.jsonl", std::process::id()));
         fs::write(&path, format!("{}\n{}\ninvalid", input, "x".repeat(35000))).unwrap();
         assert_eq!(read_latest(&path, now).unwrap().current.percent, 75);
@@ -130,9 +131,16 @@ mod tests {
         assert!(parse_jsonl("garbage\n{}", now).is_none());
     }
     #[test]
+    fn weekly_reset_days() {
+        let now = DateTime::from_timestamp(1800000000, 0).unwrap();
+        let u = parse_line(&event(25.4, now.timestamp() + 2 * 86400), now).unwrap();
+        assert_eq!(u.secondary.reset, "Resets in 2 d");
+    }
+    #[test]
     fn expired() {
         let u = parse_line(&event(99.0, 10), Utc::now()).unwrap();
         assert_eq!(u.current.percent, 100);
         assert_eq!(u.current.reset, "Reset");
+        assert_eq!(u.secondary.reset, "Reset");
     }
 }
