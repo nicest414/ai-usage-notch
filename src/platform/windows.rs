@@ -19,11 +19,13 @@ use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::LibraryLoader::GetModuleHandleW,
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    System::{LibraryLoader::GetModuleHandleW, Registry::*},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 const UPDATED: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
+const TRAY_ID: u32 = 1;
 const REFRESH: usize = 1;
 const HOVER: usize = 2;
 const KEYBOARD: usize = 3;
@@ -83,7 +85,232 @@ pub fn selected_monitor(state: &State, monitors: &[Monitor]) -> usize {
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE: &str = "AIUsageNotch";
+
+struct RegistryKey(HKEY);
+impl Drop for RegistryKey {
+    fn drop(&mut self) {
+        unsafe {
+            RegCloseKey(self.0);
+        }
+    }
+}
+fn open_run_key(access: REG_SAM_FLAGS) -> Result<RegistryKey, String> {
+    let mut key = null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            wide(RUN_KEY).as_ptr(),
+            0,
+            access,
+            &mut key,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32).to_string());
+    }
+    Ok(RegistryKey(key))
+}
+fn autostart_command(exe: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::iter::once(b'"' as u16)
+        .chain(exe.as_os_str().encode_wide())
+        .chain([b'"' as u16, 0])
+        .collect()
+}
+fn is_autostart_enabled() -> bool {
+    let Ok(key) = open_run_key(KEY_QUERY_VALUE) else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let expected = autostart_command(&exe);
+    let mut value = vec![0u16; expected.len()];
+    let mut bytes = (value.len() * 2) as u32;
+    let mut kind = 0;
+    let status = unsafe {
+        RegQueryValueExW(
+            key.0,
+            wide(RUN_VALUE).as_ptr(),
+            null(),
+            &mut kind,
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    status == ERROR_SUCCESS
+        && kind == REG_SZ
+        && bytes as usize == expected.len() * 2
+        && value == expected
+}
+fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    let key = open_run_key(KEY_SET_VALUE)?;
+    let status = if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let value = autostart_command(&exe);
+        unsafe {
+            RegSetValueExW(
+                key.0,
+                wide(RUN_VALUE).as_ptr(),
+                0,
+                REG_SZ,
+                value.as_ptr().cast(),
+                (value.len() * 2) as u32,
+            )
+        }
+    } else {
+        unsafe { RegDeleteValueW(key.0, wide(RUN_VALUE).as_ptr()) }
+    };
+    if status == ERROR_SUCCESS || (!enabled && status == ERROR_FILE_NOT_FOUND) {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(status as i32).to_string())
+    }
+}
+
+fn tray_icon_pixmap() -> Result<tiny_skia::Pixmap, String> {
+    use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+    let mut pixmap = Pixmap::new(32, 32).ok_or("Cannot allocate tray icon")?;
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(0x10, 0x13, 0x18, 255);
+    let badge = PathBuilder::from_circle(16.0, 16.0, 15.0).ok_or("Invalid badge")?;
+    pixmap.fill_path(
+        &badge,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+    paint.set_color_rgba8(0x1c, 0xd7, 0x60, 255);
+    let mut arcs = PathBuilder::new();
+    for (start, end) in [(205.0_f32, 335.0_f32), (25.0, 155.0)] {
+        for step in 0..=40 {
+            let angle = (start + (end - start) * step as f32 / 40.0).to_radians();
+            let (x, y) = (16.0 + 10.0 * angle.cos(), 16.0 + 10.0 * angle.sin());
+            if step == 0 {
+                arcs.move_to(x, y);
+            } else {
+                arcs.line_to(x, y);
+            }
+        }
+    }
+    pixmap.stroke_path(
+        &arcs.finish().ok_or("Invalid ring")?,
+        &paint,
+        &Stroke {
+            width: 3.0,
+            line_cap: tiny_skia::LineCap::Round,
+            ..Stroke::default()
+        },
+        Transform::identity(),
+        None,
+    );
+    paint.set_color_rgba8(255, 255, 255, 255);
+    let mut star = PathBuilder::new();
+    star.move_to(16.0, 9.0);
+    for (x, y) in [
+        (18.0, 14.0),
+        (23.0, 16.0),
+        (18.0, 18.0),
+        (16.0, 23.0),
+        (14.0, 18.0),
+        (9.0, 16.0),
+        (14.0, 14.0),
+    ] {
+        star.line_to(x, y);
+    }
+    star.close();
+    pixmap.fill_path(
+        &star.finish().ok_or("Invalid star")?,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+    Ok(pixmap)
+}
+
+struct TrayIcon(HICON);
+impl TrayIcon {
+    fn new() -> Result<Self, String> {
+        let pixmap = tray_icon_pixmap()?;
+        unsafe {
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = 32;
+            info.bmiHeader.biHeight = -32;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            let mut bits = null_mut();
+            let bitmap =
+                CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() {
+                return Err("Cannot create tray bitmap".into());
+            }
+            for (dst, src) in std::slice::from_raw_parts_mut(bits.cast::<u8>(), 32 * 32 * 4)
+                .chunks_exact_mut(4)
+                .zip(pixmap.data().chunks_exact(4))
+            {
+                dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
+            }
+            let mask_bits = [0u8; 32 * 4];
+            let mask = CreateBitmap(32, 32, 1, 1, mask_bits.as_ptr().cast());
+            if mask.is_null() {
+                DeleteObject(bitmap);
+                return Err("Cannot create tray mask".into());
+            }
+            let icon_info = ICONINFO {
+                fIcon: 1,
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: mask,
+                hbmColor: bitmap,
+            };
+            let icon = CreateIconIndirect(&icon_info);
+            DeleteObject(mask);
+            DeleteObject(bitmap);
+            if icon.is_null() {
+                Err("Cannot create tray icon".into())
+            } else {
+                Ok(Self(icon))
+            }
+        }
+    }
+    fn add(&self, hwnd: HWND) {
+        let mut nid = tray_data(hwnd);
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = self.0;
+        let tip = wide("AI Usage Notch");
+        nid.szTip[..tip.len()].copy_from_slice(&tip);
+        unsafe {
+            Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+    }
+}
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyIcon(self.0);
+        }
+    }
+}
+fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        ..unsafe { zeroed() }
+    }
+}
 struct App {
+    visible: bool,
+    tray_icon: TrayIcon,
+    taskbar_created: u32,
     adjusting: bool,
     top_offset: f32,
     drag: Option<(i32, f32)>,
@@ -105,6 +332,33 @@ struct App {
     escape_down: bool,
 }
 impl App {
+    fn toggle_visible(&mut self, hwnd: HWND) {
+        self.visible = !self.visible;
+        if !self.visible {
+            self.adjusting = false;
+            self.drag = None;
+            self.selected = None;
+            self.pending = None;
+            self.pinned = false;
+            self.tracking = false;
+            unsafe {
+                KillTimer(hwnd, HOVER);
+                ReleaseCapture();
+            }
+            self.save();
+        }
+        self.draw(hwnd);
+        unsafe {
+            ShowWindow(
+                hwnd,
+                if self.visible {
+                    SW_SHOWNOACTIVATE
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
+    }
     fn save(&mut self) {
         self.state.top_offset = Some(self.top_offset);
         if let Err(e) = self.state.save(&cache::path()) {
@@ -300,7 +554,12 @@ impl App {
     }
     fn action(&mut self, action: Action, hwnd: HWND) {
         match action {
-            Action::Adjust => self.toggle_adjusting(hwnd),
+            Action::Adjust => {
+                if !self.visible {
+                    self.toggle_visible(hwnd);
+                }
+                self.toggle_adjusting(hwnd);
+            }
             Action::Ring(i) => {
                 if self.selected == Some(i) && self.pinned {
                     self.pinned = false;
@@ -336,25 +595,61 @@ impl App {
 // Keep the popup menu outside the App borrow: TrackPopupMenu dispatches nested messages.
 unsafe fn menu(hwnd: HWND) {
     unsafe {
+        let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
+        if pointer.is_null() {
+            return;
+        }
+        let (visible, adjusting, multiple_monitors, side) = {
+            let Ok(app) = (*pointer).try_borrow() else {
+                return;
+            };
+            (
+                app.visible,
+                app.adjusting,
+                app.monitors.len() > 1,
+                app.state.side,
+            )
+        };
         let popup = CreatePopupMenu();
         if popup.is_null() {
             return;
         }
         for (id, label) in [
-            (5, {
-                let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
-                if !pointer.is_null() && (*pointer).borrow().adjusting {
+            (6, if visible { "Hide Notch" } else { "Show Notch" }),
+            (0, ""),
+            (1, "Refresh"),
+            (
+                5,
+                if adjusting {
                     "Done Adjusting"
                 } else {
                     "Adjust Position"
-                }
-            }),
-            (1, "Refresh"),
-            (2, "Switch Side"),
+                },
+            ),
+            (
+                2,
+                match side {
+                    DockSide::Left => "Switch Side (Right)",
+                    DockSide::Right => "Switch Side (Left)",
+                },
+            ),
             (3, "Switch Monitor"),
+            (0, ""),
+            (7, "Start with Windows"),
+            (0, ""),
             (4, "Quit"),
         ] {
-            AppendMenuW(popup, MF_STRING, id, wide(label).as_ptr());
+            if id == 3 && !multiple_monitors {
+                continue;
+            }
+            let flags = if id == 0 {
+                MF_SEPARATOR
+            } else if id == 7 && is_autostart_enabled() {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            AppendMenuW(popup, flags, id, wide(label).as_ptr());
         }
         let mut point: POINT = zeroed();
         GetCursorPos(&mut point);
@@ -372,6 +667,18 @@ unsafe fn menu(hwnd: HWND) {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
         if !pointer.is_null() {
+            if id == 7 {
+                if let Err(error) = set_autostart_enabled(!is_autostart_enabled()) {
+                    eprintln!("Startup: {error}");
+                }
+                return;
+            }
+            if id == 6 {
+                if let Ok(mut app) = (*pointer).try_borrow_mut() {
+                    app.toggle_visible(hwnd);
+                }
+                return;
+            }
             if let Some(action) = match id {
                 1 => Some(Action::Refresh),
                 2 => Some(Action::Side),
@@ -403,7 +710,7 @@ unsafe extern "system" fn window_proc(
         if pointer.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        if msg == WM_RBUTTONUP {
+        if msg == WM_RBUTTONUP || (msg == WM_TRAY && lparam as u32 == WM_RBUTTONUP) {
             menu(hwnd);
             return 0;
         }
@@ -412,6 +719,8 @@ unsafe extern "system" fn window_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         if msg == WM_DESTROY {
+            // Destruction can be reentrant while App is mutably borrowed.
+            Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
             KillTimer(hwnd, REFRESH);
             KillTimer(hwnd, HOVER);
             KillTimer(hwnd, KEYBOARD);
@@ -422,7 +731,17 @@ unsafe extern "system" fn window_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
         let app = &mut *guard;
+        if app.taskbar_created != 0 && msg == app.taskbar_created {
+            app.tray_icon.add(hwnd);
+            return 0;
+        }
         match msg {
+            WM_TRAY => {
+                if lparam as u32 == WM_LBUTTONUP {
+                    app.toggle_visible(hwnd);
+                }
+                0
+            }
             UPDATED => {
                 let old = app.state.visible(&app.services);
                 while let Ok(updates) = app.receive.try_recv() {
@@ -438,7 +757,7 @@ unsafe extern "system" fn window_proc(
                     .ne(new.iter().map(|u| u.service))
                 {
                     KillTimer(hwnd, HOVER);
-                    if !app.pinned {
+                    if app.visible && !app.pinned {
                         SetTimer(hwnd, HOVER, 220, None);
                     }
                 }
@@ -537,7 +856,7 @@ unsafe extern "system" fn window_proc(
                     }
                     HOVER => {
                         KillTimer(hwnd, HOVER);
-                        if !app.pinned && !app.adjusting {
+                        if app.visible && !app.pinned && !app.adjusting {
                             let next = match app.cursor_hit(hwnd) {
                                 Some(Action::Ring(i)) => Some(i),
                                 Some(_) => app.selected,
@@ -554,6 +873,7 @@ unsafe extern "system" fn window_proc(
                         let down = GetAsyncKeyState(0x1b) < 0;
                         if down
                             && !app.escape_down
+                            && app.visible
                             && (app.adjusting || app.cursor_hit(hwnd).is_some())
                         {
                             if app.adjusting {
@@ -623,6 +943,9 @@ pub fn run(
     let selected = selected.filter(|_| !adjust);
     let (send, receive) = mpsc::channel();
     let app = Box::new(RefCell::new(App {
+        visible: true,
+        tray_icon: TrayIcon::new()?,
+        taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
         adjusting: adjust,
         top_offset: state.top_offset.unwrap_or(super::DEFAULT_TOP_OFFSET),
         drag: None,
@@ -678,6 +1001,7 @@ pub fn run(
             return Err(e);
         }
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        app.borrow().tray_icon.add(hwnd);
         if adjust {
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);
@@ -704,5 +1028,31 @@ pub fn run(
         Err(e)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_icon_has_visible_rgba_pixels_and_transparent_background() {
+        let icon = tray_icon_pixmap().unwrap();
+        assert_eq!((icon.width(), icon.height()), (32, 32));
+        assert_eq!(icon.data().len(), 32 * 32 * 4);
+        assert!(icon.data().chunks_exact(4).any(|p| p[3] != 0));
+        assert_eq!(&icon.data()[..4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn startup_command_quotes_executable_paths() {
+        for path in [
+            r"C:\Program Files\AI Usage Notch\ai-usage-notch.exe",
+            r"C:\apps\ai-usage-notch.exe",
+            r"C:\ユーザー\AI Notch\app.exe",
+        ] {
+            let command = autostart_command(std::path::Path::new(path));
+            assert_eq!(command, wide(&format!("\"{path}\"")));
+        }
     }
 }
