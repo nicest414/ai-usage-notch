@@ -3,15 +3,17 @@ use crate::{cache::State, model::AiService, render::Renderer};
 pub const DEFAULT_TOP_OFFSET: f32 = 140.0;
 
 /// All arguments are logical pixels, relative to the top of the work area.
+/// Allow 24 pixels of top overhang and 34 pixels for the bottom lip and corners.
 pub fn clamp_top_offset(offset: f32, work_logical_h: f32, window_logical_h: f32) -> f32 {
-    let max = (work_logical_h - window_logical_h).max(0.0);
-    let max = if max.is_finite() { max } else { 0.0 };
+    let min = -24.0;
+    let max = (work_logical_h - window_logical_h + 34.0).max(min);
+    let max = if max.is_finite() { max } else { min };
     let offset = if offset.is_nan() {
         DEFAULT_TOP_OFFSET
     } else {
         offset
     };
-    offset.clamp(0.0, max)
+    offset.clamp(min, max)
 }
 
 #[cfg(any(unix, test))]
@@ -58,13 +60,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn position_clamps_to_work_area() {
-        assert_eq!(clamp_top_offset(-10.0, 1080.0, 208.0), 0.0);
-        assert_eq!(clamp_top_offset(1000.0, 1080.0, 208.0), 872.0);
-        assert_eq!(clamp_top_offset(140.0, 180.0, 208.0), 0.0);
+    fn position_allows_top_and_bottom_overhang() {
+        assert_eq!(clamp_top_offset(-30.0, 1080.0, 208.0), -24.0);
+        assert_eq!(clamp_top_offset(-24.0, 1080.0, 208.0), -24.0);
+        assert_eq!(clamp_top_offset(-10.0, 1080.0, 208.0), -10.0);
+        assert_eq!(clamp_top_offset(906.0, 1080.0, 208.0), 906.0);
+        assert_eq!(clamp_top_offset(1000.0, 1080.0, 208.0), 906.0);
         assert_eq!(clamp_top_offset(140.0, 1080.0, 208.0), 140.0);
+        assert_eq!(clamp_top_offset(f32::INFINITY, 1080.0, 208.0), 906.0);
+        assert_eq!(clamp_top_offset(f32::NEG_INFINITY, 1080.0, 208.0), -24.0);
+    }
+
+    #[test]
+    fn position_clamps_when_window_exceeds_work_area() {
+        assert_eq!(clamp_top_offset(140.0, 180.0, 208.0), 6.0);
+        assert_eq!(clamp_top_offset(140.0, 150.0, 208.0), -24.0);
+        assert_eq!(clamp_top_offset(140.0, 100.0, 208.0), -24.0);
+    }
+
+    #[test]
+    fn nan_position_clamps_default_offset() {
         assert_eq!(clamp_top_offset(f32::NAN, 1080.0, 208.0), 140.0);
-        assert_eq!(clamp_top_offset(f32::INFINITY, 1080.0, 208.0), 872.0);
-        assert_eq!(clamp_top_offset(f32::NEG_INFINITY, 1080.0, 208.0), 0.0);
+        assert_eq!(clamp_top_offset(f32::NAN, 180.0, 208.0), 6.0);
+        assert_eq!(clamp_top_offset(f32::NAN, 100.0, 208.0), -24.0);
     }
 }
